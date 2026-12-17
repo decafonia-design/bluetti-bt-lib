@@ -2,10 +2,12 @@ import argparse
 import asyncio
 import json
 import logging
+import sys
 
 from ..bluetooth.device_reader import DeviceReader, DeviceReaderConfig
 from ..base_devices import BaseDeviceV1, BaseDeviceV2
 from .types import ReadallData
+from .compat import strip_switch_values
 
 
 async def async_read_device(address: str, iot_version: int, encryption: bool):
@@ -73,15 +75,18 @@ def start():
     parser.add_argument("-m", "--mac", type=str, help="Mac-address of the powerstation")
     parser.add_argument("-v", "--version", type=int, help="IoT protocol version")
     parser.add_argument(
-        "-e", "--encryption", type=bool, help="Add this if encryption is needed"
+        "-e",
+        "--encryption",
+        action="store_true",
+        help="Add this if encryption is needed",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(strip_switch_values(sys.argv[1:]))
 
     if args.mac is None or args.version is None:
         parser.print_help()
         return
 
-    encryption = False if args.encryption is None else True
+    encryption = args.encryption
 
     logging.basicConfig(level=logging.WARNING)
 

@@ -17,7 +17,7 @@ modbus_crc = crcmod.predefined.mkCrcFun("modbus")
 
 
 def swap_bytes(data: bytes):
-    """Swaps the place of every other byte, returning a new byte array"""
+    """Swaps each pair of adjacent bytes, returning a copy."""
     arr = bytearray(data)
     for i in range(0, len(arr) - 1, 2):
         arr[i], arr[i + 1] = arr[i + 1], arr[i]
@@ -103,7 +103,7 @@ class BleakClientMock:
         self,
         char_specifier: Union[BleakGATTCharacteristic, int, str, uuid.UUID],
         data: Buffer,
-        response: bool = None,
+        response: bool | None = None,
     ) -> None:
         if self._callback is None:
             # Nobody is listening on the notify characteristic

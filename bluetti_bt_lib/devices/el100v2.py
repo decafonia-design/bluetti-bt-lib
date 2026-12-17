@@ -7,6 +7,7 @@ from ..fields import (
     NumberField,
     SelectField,
     SwitchField,
+    OneWaySwitchField,
     DecimalField,
     VersionField,
     SwapStringField,
@@ -15,6 +16,13 @@ from ..base_devices import BaseDeviceV2
 
 
 class EL100V2(BaseDeviceV2):
+    # Same merge limits as the AP300, though this profile saves no request:
+    # 2005..2020 is exactly 16 registers, so 2021 cannot join the merged
+    # block. Kept for consistency; the station answered the 16-register read
+    # cleanly.
+    max_poll_block = 16
+    max_poll_gap = 8
+
     def __init__(self):
         super().__init__(
             [
@@ -36,13 +44,16 @@ class EL100V2(BaseDeviceV2):
                 SwitchField(FieldName.CTRL_GRID_CHARGE_ON, 2008),
                 SwitchField(FieldName.CTRL_AC, 2011),
                 SwitchField(FieldName.CTRL_DC, 2012),
+                # Power off: this model has no standby, so 2013 only shuts it
+                # down. Word 1 confirmed here; the Apex 300's 2 is accepted but
+                # inert. Already inside the 2005+16 block.
+                OneWaySwitchField(FieldName.CTRL_POWER_OFF, 2013, action_value=1),
                 SwitchField(FieldName.CTRL_ECO_DC, 2014),
                 SelectField(FieldName.CTRL_ECO_TIME_MODE_DC, 2015, EcoMode),
-                # The app lets the owner set the DC eco auto-off threshold.
+                # Eco auto-off thresholds, ranged as the app does.
                 NumberField(FieldName.CTRL_ECO_MIN_POWER_DC, 2016, 1, 5, 20, 1),
                 SwitchField(FieldName.CTRL_ECO_AC, 2017),
                 SelectField(FieldName.CTRL_ECO_TIME_MODE_AC, 2018, EcoMode),
-                # ... and the AC one, which the app ranges at 10-40 W.
                 NumberField(FieldName.CTRL_ECO_MIN_POWER_AC, 2019, 1, 10, 40, 1),
                 SelectField(FieldName.CTRL_CHARGING_MODE, 2020, ChargingMode),
                 SwitchField(FieldName.CTRL_POWER_LIFTING, 2021),

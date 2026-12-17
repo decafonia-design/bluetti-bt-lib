@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import logging
+import sys
 from typing import Any
 
 from bleak import BleakClient
@@ -14,9 +15,10 @@ from ..bluetooth.device_reader import (
     DeviceReaderConfig,
     bluez_adapter_kwargs,
 )
-from ..devices.charger2 import CHARGER2
+from ..fields import OneWaySwitchField
 from ..utils.device_builder import build_device
 from bleak.exc import BleakError
+from .compat import strip_switch_values
 
 
 async def async_write(
@@ -37,68 +39,112 @@ async def async_write(
 
     print("Client created")
 
-    control_fields = {
-        "ctrl_system_on_off",
-        "ctrl_silent_charging",
-    }
-    field_obj = next((f for f in built.fields if f.name == field), None)
-    # Shared-register controls (15600, and 15626 via compose) are written as
-    # a read-modify-write and need a reader on the same connection.
-    needs_reader = isinstance(built, CHARGER2) and (
-        field in control_fields or callable(getattr(field_obj, "compose", None))
+    # A one-way switch has no value of its own: the word it sends is a property
+    # of the field, so --on means "send the word". -v overrides it, which is how
+    # a model whose word is unconfirmed gets swept without a rebuild per
+    # candidate; the device is built fresh for this run, so it cannot leak.
+    one_way = next(
+        (
+            f
+            for f in built.fields
+            if f.name == field and isinstance(f, OneWaySwitchField)
+        ),
+        None,
     )
+    if one_way is not None:
+        if isinstance(value, int) and not isinstance(value, bool):
+            if not 0 <= value <= 0xFFFF:
+                print(f"Word out of range 0-65535: {value}")
+                return
+            one_way.action_value = value
+            value = True
+        if value is True:
+            print(f"Writing {one_way.action_value} to register {one_way.address}")
 
-    if needs_reader:
-        # The reader and writer must share one BLE connection and lock.
-        polling_lock = asyncio.Lock()
+    # A field that is half of a shared state word needs a reader to supply the
+    # rest of that word, so the writer has to be built on the reader's link.
+    needs_reader = built.requires_read_modify_write(field)
 
-        reader = DeviceReader(
-            address,
-            built,
-            asyncio.Future,
-            DeviceReaderConfig(use_encryption=encryption, adapter=adapter),
-            lock=polling_lock,
-            ble_client=client,
-        )
+    # Initialised up front so the cleanup below can tell what was built.
+    reader = None
+    writer = None
+    try:
+        if needs_reader:
+            # The reader and writer must share one BLE connection and lock.
+            polling_lock = asyncio.Lock()
 
-        print("Reader created")
+            reader = DeviceReader(
+                address,
+                built,
+                asyncio.Future,
+                DeviceReaderConfig(use_encryption=encryption, adapter=adapter),
+                lock=polling_lock,
+                ble_client=client,
+            )
 
-        # Connect the shared BLE client before the reader sets up notifications.
+            print("Reader created")
+
+            # Connect the shared BLE client before the reader sets up notifications.
+            try:
+                async with polling_lock:
+                    if not client.is_connected:
+                        await client.connect()
+
+                    if not await reader.connect():
+                        print("Unable to connect to device")
+                        return
+            except BleakError as err:
+                print(f"Unable to connect to device: {err}")
+                return
+
+            writer = DeviceWriter(
+                client,
+                built,
+                DeviceWriterConfig(timeout=timeout, use_encryption=encryption),
+                lock=polling_lock,
+                reader=reader,
+            )
+
+            writer.attach(reader.encryption)
+
+        else:
+            writer = DeviceWriter(
+                client,
+                built,
+                DeviceWriterConfig(timeout=timeout, use_encryption=encryption),
+            )
+
+        print("Writer created")
+
+        await writer.write(field, value)
+    finally:
+        # The reader stops its notification subscription, the writer clears its
+        # own state, and this script owns the physical disconnect: it built the
+        # BleakClient, and neither library component drops a caller-supplied one.
+        #
+        # stop_notify needs a live connection, so the client goes down last.
+        # Both disconnect() methods take polling_lock, so this must stay outside
+        # the `async with polling_lock` above or it deadlocks.
+        #
+        # Each step is guarded on its own so a failure stopping notifications
+        # cannot skip the disconnect that frees the powerstation. Bare Exception
+        # is deliberate: CancelledError derives from BaseException and should
+        # propagate.
+        if reader is not None:
+            try:
+                await reader.disconnect()
+            except Exception as err:
+                print(f"Error cleaning up reader: {err}")
+        if writer is not None:
+            try:
+                await writer.disconnect()
+            except Exception as err:
+                print(f"Error cleaning up writer: {err}")
         try:
-            async with polling_lock:
-                if not client.is_connected:
-                    await client.connect()
-
-                if not await reader.connect():
-                    print("Unable to connect to device")
-                    await client.disconnect()
-                    return
-        except BleakError as err:
-            print(f"Unable to connect to device: {err}")
-            return
-
-        writer = DeviceWriter(
-            client,
-            built,
-            DeviceWriterConfig(timeout=timeout, use_encryption=encryption),
-            lock=polling_lock,
-            reader=reader,
-        )
-
-        # Reuse the reader's notification handler and encryption session.
-        writer.attach(reader.encryption)
-
-    else:
-        # Preserve the existing path for other devices and fields.
-        writer = DeviceWriter(
-            client,
-            built,
-            DeviceWriterConfig(timeout=timeout, use_encryption=encryption),
-        )
-
-    print("Writer created")
-
-    await writer.write(field, value)
+            if client.is_connected:
+                await client.disconnect()
+        except Exception as err:
+            print(f"Error disconnecting client: {err}")
 
 
 def start():
@@ -108,14 +154,27 @@ def start():
     parser.add_argument(
         "-t", "--type", type=str, help="Type of the powerstation (AC70 f.ex.)"
     )
-    parser.add_argument("--on", type=bool, help="Value to write")
-    parser.add_argument("--off", type=bool, help="Value to write")
-    parser.add_argument("-v", "--value", type=int, help="Value to write")
+    value_group = parser.add_mutually_exclusive_group()
+    value_group.add_argument(
+        "--on", action="store_true", help="Turn the field on (takes no value)"
+    )
+    value_group.add_argument(
+        "--off", action="store_true", help="Turn the field off (takes no value)"
+    )
+    parser.add_argument(
+        "-v",
+        "--value",
+        type=int,
+        help="Value to write (for a one-way switch, the word to send)",
+    )
     parser.add_argument(
         "-s", "--select", type=str, help="Value to write to a Select/Enum field"
     )
     parser.add_argument(
-        "-e", "--encryption", type=bool, help="Add this if encryption is needed"
+        "-e",
+        "--encryption",
+        action="store_true",
+        help="Add this if encryption is needed",
     )
     parser.add_argument(
         "-a",
@@ -131,33 +190,33 @@ def start():
         "read-back (default 15; an encrypted station can need more)",
     )
     parser.add_argument("field", type=str, help="Field name (ctrl_dc f.ex.)")
-    args = parser.parse_args()
+    args = parser.parse_args(strip_switch_values(sys.argv[1:]))
 
     if args.mac is None or args.type is None or args.field is None:
         parser.print_help()
         return
 
-    # No value given
-    if (
-        args.on is None
-        and args.off is None
-        and args.value is None
-        and args.select is None
-    ):
+    if not (args.on or args.off or args.value is not None or args.select):
         parser.print_help()
         return
 
-    value = args.on is not None
-    if args.off is not None:
-        value = False
-
-    if args.value is not None:
-        value = args.value
-
+    # Precedence: select > value > off > on.
     if args.select:
         value = args.select
+    elif args.value is not None:
+        value = args.value
+    elif args.off:
+        value = False
+    else:
+        value = True
 
     logging.basicConfig(level=logging.WARNING)
+
+    extra = {}
+    if args.adapter:
+        extra["adapter"] = args.adapter
+    if args.timeout != 15:
+        extra["timeout"] = args.timeout
 
     asyncio.run(
         async_write(
@@ -166,8 +225,7 @@ def start():
             args.encryption,
             args.field,
             value,
-            args.adapter,
-            args.timeout,
+            **extra,
         )
     )
 

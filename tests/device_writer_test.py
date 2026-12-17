@@ -21,6 +21,8 @@ from bluetti_bt_lib.devices.ac180 import AC180
 from bluetti_bt_lib.fields import (
     FieldName,
     NumberField,
+    OneWaySwitchField,
+    PulseSwitchField,
     SelectField,
     SwitchField,
     UIntField,
@@ -129,10 +131,9 @@ class TestDeviceWriter(unittest.IsolatedAsyncioTestCase):
 
         self.ble_mock.start_notify = counting_start_notify
 
-        # The mock never completes the key exchange, so each connect()
-        # attempt fails at the handshake wait. Every attempt must still
-        # (re-)subscribe the notifier instead of trusting stale
-        # ownership state left over from the previous connection.
+        # The mock never completes the key exchange, so each connect() attempt
+        # fails at the handshake wait. Every attempt must still (re-)subscribe
+        # the notifier instead of trusting stale ownership state.
         writer = DeviceWriter(
             self.ble_mock,
             self.device,
@@ -154,7 +155,7 @@ class TestDeviceWriter(unittest.IsolatedAsyncioTestCase):
             _select_verification_delay(fast),
             DEFAULT_VERIFICATION_WINDOW_SECONDS,
         )
-        self.assertEqual(DEFAULT_VERIFICATION_WINDOW_SECONDS, 3.5)
+        self.assertEqual(DEFAULT_VERIFICATION_WINDOW_SECONDS, 4.0)
 
         # A field-declared window wins over the default.
         slow = NumberField(
@@ -180,8 +181,11 @@ class TestDeviceWriter(unittest.IsolatedAsyncioTestCase):
 
         async def start_notify_completes_handshake(char, callback, **kwargs):
             await original_start_notify(char, callback, **kwargs)
-            # Pretend the key exchange completed so connect() proceeds.
+            # Pretend the key exchange completed so connect() proceeds. A
+            # completed exchange sets both halves of is_ready_for_commands;
+            # setting only the key would leave a session a write has to refuse.
             writer.encryption.secure_aes_key = b"0" * 16
+            writer.encryption.peer_pubkey = object()
             writer.encryption_ready.set()
 
         self.ble_mock.start_notify = start_notify_completes_handshake
@@ -294,13 +298,291 @@ class TestVerifiedSelectWrite(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.verified)
 
 
+STANDBY_ON = 8
+
+
+class TestPulseSwitchWrite(unittest.IsolatedAsyncioTestCase):
+    """A pulse moves the station whichever way it is asked, so a request that
+    already matches the state it reports must not send one at all."""
+
+    async def asyncSetUp(self):
+        self.client = ClientMockNoEncryption()
+        self.original_write = self.client.write_gatt_char
+        self.device = BluettiDevice(
+            fields=[
+                PulseSwitchField(
+                    FieldName.CTRL_SLEEP_MODE,
+                    174,
+                    pulse_address=2013,
+                    pulse_value=2,
+                    on_bit=STANDBY_ON,
+                    verification_delay=0.05,
+                )
+            ]
+        )
+        self.lock = asyncio.Lock()
+        self.reader = DeviceReader(
+            mac=self.client.address,
+            bluetti_device=self.device,
+            future_builder_method=asyncio.get_running_loop().create_future,
+            config=DeviceReaderConfig(timeout=10),
+            lock=self.lock,
+            ble_client=self.client,
+        )
+        self.writer = DeviceWriter(
+            self.client,
+            self.device,
+            DeviceWriterConfig(timeout=10),
+            self.lock,
+            reader=self.reader,
+        )
+
+        self.pulses: list[tuple[int, int]] = []
+        self.awake = True
+
+        def set_state(awake: bool) -> None:
+            self.awake = awake
+            self.client.add_r_int(174, 0 if awake else STANDBY_ON)
+
+        self.set_state = set_state
+        set_state(awake=True)
+
+        async def pulse_station(char_specifier, data, response=None):
+            command = bytes(data)
+            if len(command) >= 4 and command[1] == 6:
+                address, value = struct.unpack_from("!HH", command, 2)
+                self.pulses.append((address, value))
+                if address == 2013 and value == 2:
+                    # 2013 is a power button: it wakes or sleeps the station
+                    # depending on where it already was, and reads 0 either way.
+                    set_state(not self.awake)
+                return
+
+            await self.original_write(char_specifier, data, response)
+
+        self.client.write_gatt_char = pulse_station
+
+    async def asyncTearDown(self):
+        await self.reader.disconnect()
+
+    async def test_a_request_that_matches_the_state_sends_no_pulse(self):
+        # Home Assistant retries a switch service call, so this is the common
+        # case; the old behaviour pulsed anyway.
+        self.set_state(awake=True)
+
+        result = await self.writer.write_verified(
+            FieldName.CTRL_SLEEP_MODE.value, False
+        )
+
+        self.assertEqual([], self.pulses)
+        self.assertTrue(result.write_succeeded)
+        self.assertTrue(result.readback_succeeded)
+        self.assertTrue(result.verified)
+        self.assertEqual(
+            {FieldName.CTRL_SLEEP_MODE.value: False},
+            result.values,
+        )
+        self.assertTrue(self.awake)
+
+    async def test_a_request_that_moves_the_state_pulses_once(self):
+        self.set_state(awake=True)
+
+        result = await self.writer.write_verified(FieldName.CTRL_SLEEP_MODE.value, True)
+
+        self.assertEqual([(2013, 2)], self.pulses)
+        self.assertTrue(result.verified)
+        self.assertEqual(
+            {FieldName.CTRL_SLEEP_MODE.value: True},
+            result.values,
+        )
+
+    async def test_a_verified_write_is_refused_while_the_state_is_unknown(self):
+        # A pulse of unknown direction cannot deliver the state this API
+        # promises: a station already in the requested state would report the
+        # change it just made as a write that had not landed.
+        async def no_answer(*_args, **_kwargs):
+            return None
+
+        self.reader.read_locked = no_answer
+
+        with self.assertLogs(
+            "bluetti_bt_lib.bluetooth.device_writer", level="WARNING"
+        ) as logs:
+            result = await self.writer.write_verified(
+                FieldName.CTRL_SLEEP_MODE.value, True
+            )
+
+        self.assertEqual([], self.pulses)
+        self.assertFalse(result.write_succeeded)
+        self.assertFalse(result.readback_succeeded)
+        self.assertFalse(result.verified)
+        self.assertIsNone(result.values)
+        self.assertTrue(any("was not sent" in line for line in logs.output))
+
+    async def test_a_plain_write_still_pulses_while_the_state_is_unknown(self):
+        # A plain write promises only that the command is sent, so it keeps the
+        # pulse rather than lose the control over one failed read.
+        async def no_answer(*_args, **_kwargs):
+            return None
+
+        self.reader.read_locked = no_answer
+
+        with self.assertLogs(
+            "bluetti_bt_lib.bluetooth.device_writer", level="WARNING"
+        ) as logs:
+            result = await self.writer.write(FieldName.CTRL_SLEEP_MODE.value, True)
+
+        self.assertEqual([(2013, 2)], self.pulses)
+        self.assertTrue(result)
+        self.assertTrue(any("sending it anyway" in line for line in logs.output))
+
+    async def test_a_writer_without_a_reader_still_pulses(self):
+        # A standalone writer has no way to read the state first, so it keeps
+        # the old unconditional behaviour rather than refusing the control.
+        writer = DeviceWriter(
+            self.client,
+            self.device,
+            DeviceWriterConfig(timeout=10),
+            self.lock,
+        )
+
+        result = await writer.write(FieldName.CTRL_SLEEP_MODE.value, False)
+
+        self.assertEqual([(2013, 2)], self.pulses)
+        self.assertTrue(result)
+
+
+class TestOneWaySwitchWrite(unittest.IsolatedAsyncioTestCase):
+    """A one-way switch leaves the station behind it.
+
+    The Elite 100 V2's power off shuts the station down with nothing left
+    listening, so there is no state to read back afterwards and no word that
+    turns it back on.
+    """
+
+    async def asyncSetUp(self):
+        self.client = ClientMockNoEncryption()
+        self.original_write = self.client.write_gatt_char
+        self.device = BluettiDevice(
+            fields=[
+                OneWaySwitchField(FieldName.CTRL_POWER_OFF, 2013, action_value=2)
+            ]
+        )
+        self.lock = asyncio.Lock()
+        self.reader = DeviceReader(
+            mac=self.client.address,
+            bluetti_device=self.device,
+            future_builder_method=asyncio.get_running_loop().create_future,
+            config=DeviceReaderConfig(timeout=10),
+            lock=self.lock,
+            ble_client=self.client,
+        )
+        self.writer = DeviceWriter(
+            self.client,
+            self.device,
+            DeviceWriterConfig(timeout=10),
+            self.lock,
+            reader=self.reader,
+        )
+
+        self.writes: list[tuple[int, int]] = []
+        self.reads = 0
+        self.client.add_r_int(2013, 0)
+
+        async def watch(char_specifier, data, response=None):
+            command = bytes(data)
+            if len(command) >= 4 and command[1] == 6:
+                self.writes.append(struct.unpack_from("!HH", command, 2))
+                # The station has shut down; nothing answers from here on.
+                return
+            if len(command) >= 4 and command[1] == 3:
+                self.reads += 1
+            await self.original_write(char_specifier, data, response)
+
+        self.client.write_gatt_char = watch
+
+    async def asyncTearDown(self):
+        await self.reader.disconnect()
+
+    async def test_turning_it_on_sends_the_word_and_asks_for_nothing_back(self):
+        # A read-back would find the link down or answer from before the write,
+        # either way making a power off that worked look like a failed write.
+        result = await self.writer.write_verified(
+            FieldName.CTRL_POWER_OFF.value, True
+        )
+
+        self.assertEqual([(2013, 2)], self.writes)
+        self.assertEqual(0, self.reads)
+        self.assertTrue(result.write_succeeded)
+        self.assertTrue(result.readback_succeeded)
+        self.assertTrue(result.verified)
+        self.assertEqual(
+            {FieldName.CTRL_POWER_OFF.value: False},
+            result.values,
+        )
+
+    async def test_turning_it_off_sends_nothing(self):
+        # The switch is always off and no word on 2013 means "stay on". Home
+        # Assistant re-issues a switch call, so this is the common case rather
+        # than a corner of it, and it must not land on the rejection path.
+        result = await self.writer.write_verified(
+            FieldName.CTRL_POWER_OFF.value, False
+        )
+
+        self.assertEqual([], self.writes)
+        self.assertEqual(0, self.reads)
+        self.assertTrue(result.write_succeeded)
+        self.assertTrue(result.verified)
+        self.assertEqual(
+            {FieldName.CTRL_POWER_OFF.value: False},
+            result.values,
+        )
+
+    async def test_a_plain_write_off_sends_nothing_either(self):
+        self.assertTrue(
+            await self.writer.write(FieldName.CTRL_POWER_OFF.value, False)
+        )
+        self.assertEqual([], self.writes)
+
+    async def test_a_plain_write_on_sends_the_word(self):
+        self.assertTrue(
+            await self.writer.write(FieldName.CTRL_POWER_OFF.value, True)
+        )
+        self.assertEqual([(2013, 2)], self.writes)
+
+    async def test_a_writer_without_a_reader_can_still_switch_off(self):
+        # Nothing is read before or after a one-way switch, so the control does
+        # not depend on a consumer that happens to have a reader to hand.
+        writer = DeviceWriter(
+            self.client,
+            self.device,
+            DeviceWriterConfig(timeout=10),
+            self.lock,
+        )
+
+        self.assertTrue(await writer.write(FieldName.CTRL_POWER_OFF.value, True))
+        self.assertEqual([(2013, 2)], self.writes)
+
+    async def test_a_direction_that_is_not_a_bool_is_rejected(self):
+        # Falling through to truthiness would send the station off for "off".
+        with self.assertLogs(
+            "bluetti_bt_lib.bluetooth.device_writer", level="ERROR"
+        ):
+            result = await self.writer.write_verified(
+                FieldName.CTRL_POWER_OFF.value, "on"
+            )
+
+        self.assertEqual([], self.writes)
+        self.assertFalse(result.write_succeeded)
+        self.assertFalse(result.verified)
+
+
 class TestSlowStationIsReRead(unittest.IsolatedAsyncioTestCase):
     """The verification delay is a window, and the read-back is retried in it.
 
-    The AC300 tower applies a control write but only reflects it in its own
-    register some time later, by an amount that varies from write to write. A
-    single read-back after one fixed pause races that refresh and loses about
-    half the time, which reads as a failed write check.
+    The AC300 tower applies a control write but reflects it in its own register
+    only some time later, by an amount that varies from write to write, so a
+    single read-back after one fixed pause races that refresh.
     """
 
     WINDOW = DEFAULT_VERIFICATION_WINDOW_SECONDS
@@ -381,6 +663,17 @@ class TestSlowStationIsReRead(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.verified)
         self.assertEqual(self.reads, 2)
 
+    async def test_a_station_that_only_refreshes_near_the_end_is_confirmed(self):
+        # The AC300's UPS mode register has been seen to follow a write after
+        # the previous 3.5s window had already given up, so a refresh just past
+        # that mark but inside the current window must still be caught.
+        self.lag_station(3.7)
+        self.client.add_r_int(150, 0)
+
+        result = await self.writer.write_verified(FieldName.CTRL_AC.value, True)
+
+        self.assertTrue(result.verified)
+
     async def test_a_station_that_never_catches_up_is_not_verified(self):
         self.lag_station(5.0)
         self.client.add_r_int(150, 0)
@@ -399,16 +692,21 @@ class TestSlowStationIsReRead(unittest.IsolatedAsyncioTestCase):
 
 class TestEncryptionReadyWait(unittest.IsolatedAsyncioTestCase):
     async def test_verified_write_does_not_wait_out_the_whole_budget(self):
-        # A session that never becomes ready used to hold the polling lock
-        # until the entire write timed out, leaving the caller with a bare
-        # timeout and no explanation of why nothing was sent.
+        # A session that never becomes ready used to hold the polling lock until
+        # the whole write timed out, leaving the caller with a bare timeout.
         client = ClientMockNoEncryption()
+        # A writer handed a reader has to share that reader's polling_lock, so
+        # the fake carries one and the writer is built with it.
+        reader_lock = asyncio.Lock()
+        fake_reader = SimpleNamespace(
+            encryption=BluettiEncryption(), polling_lock=reader_lock
+        )
         writer = DeviceWriter(
             client,
             AC180(),
             DeviceWriterConfig(timeout=4, use_encryption=True),
-            asyncio.Lock(),
-            reader=SimpleNamespace(encryption=BluettiEncryption()),
+            reader_lock,
+            reader=fake_reader,
         )
         writer.attach()
 
@@ -422,3 +720,41 @@ class TestEncryptionReadyWait(unittest.IsolatedAsyncioTestCase):
         # running the whole timeout.
         self.assertGreater(elapsed, 0.5)
         self.assertLess(elapsed, 3.5)
+
+    async def test_unverified_write_is_refused_without_a_session(self):
+        # An unverified write used to skip this wait, so a writer attached to a
+        # key-less session put the command on the wire. A station ignores what
+        # it cannot decrypt, and the caller was told the write had succeeded.
+        client = ClientMockNoEncryption()
+        reader_lock = asyncio.Lock()
+        fake_reader = SimpleNamespace(
+            encryption=BluettiEncryption(), polling_lock=reader_lock
+        )
+        writer = DeviceWriter(
+            client,
+            AC180(),
+            DeviceWriterConfig(timeout=1, use_encryption=True),
+            reader_lock,
+            reader=fake_reader,
+        )
+        writer.attach()
+
+        writes = 0
+        original_write_gatt_char = client.write_gatt_char
+
+        async def counting_write_gatt_char(*args, **kwargs):
+            nonlocal writes
+            writes += 1
+            return await original_write_gatt_char(*args, **kwargs)
+
+        client.write_gatt_char = counting_write_gatt_char
+
+        with self.assertLogs(
+            "bluetti_bt_lib.bluetooth.device_writer", level="WARNING"
+        ) as logs:
+            result = await writer.write(FieldName.CTRL_AC.value, True)
+
+        self.assertFalse(result)
+        self.assertEqual(writes, 0)
+        # The log has to name the real reason, not just report a failure.
+        self.assertIn("Encryption session was not ready", "\n".join(logs.output))

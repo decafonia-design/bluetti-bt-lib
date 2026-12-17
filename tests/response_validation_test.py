@@ -98,12 +98,16 @@ class LateMock(ClientMockNoEncryption):
     answered twice.
     """
 
-    def __init__(self, latency: float, first: list[float] | None = None) -> None:
+    def __init__(self, latency: float, first: list[float] | None = None,
+                 repeats: int = 0, repeat_gap: float = 0.0) -> None:
         super().__init__()
         self.latency = latency
         self.first = list(first or [])
+        self.repeats = repeats
+        self.repeat_gap = repeat_gap
         self.commands: list[bytes] = []
         self.tasks: list[asyncio.Task] = []
+        self.delivered: list[bytes] = []
 
     async def write_gatt_char(self, char, data, response=None) -> None:
         request = bytes(data)
@@ -124,17 +128,130 @@ class LateMock(ClientMockNoEncryption):
             await asyncio.sleep(delay)
             for answer in answers:
                 if self._callback is not None:
+                    self.delivered.append(bytes(answer))
                     await self._callback(char, bytearray(answer))
+            for _ in range(self.repeats):
+                await asyncio.sleep(self.repeat_gap)
+                for answer in answers:
+                    if self._callback is not None:
+                        await self._callback(char, bytearray(answer))
 
         self.tasks.append(asyncio.create_task(later()))
 
 
+class ChangingLateMock(LateMock):
+    """A LateMock whose register moves on between the two asks of a retry.
+
+    Each answer is built when its ask arrives, so the two answers differ -- the
+    way SOC, current or power drift on a station -- and the duplicate filter
+    cannot drop the second one.
+    """
+
+    def __init__(self, latency, first, register, new_value) -> None:
+        super().__init__(latency, first)
+        self.register = register
+        self.new_value = new_value
+
+    async def write_gatt_char(self, char, data, response=None) -> None:
+        if bytes(data) in self.commands:
+            self.add_r_int(self.register, self.new_value)
+        await super().write_gatt_char(char, data, response)
+
+
+class OneAnswerOnlyMock(LateMock):
+    """A LateMock that answers the first ask of a retry and ignores the second.
+
+    The retry is the identical request, so a station that has already answered
+    once stays silent: the drain then has nothing to wait for.
+    """
+
+    async def write_gatt_char(self, char, data, response=None) -> None:
+        if bytes(data) in self.commands:
+            return
+        await super().write_gatt_char(char, data, response)
+
+
 class TestSecondAnswerToARetry(unittest.IsolatedAsyncioTestCase):
+    def make_reader(self, ble_mock):
+        return DeviceReader(
+            "00:11:00:11:00:11",
+            AC60(),
+            asyncio.get_running_loop().create_future,
+            ble_client=ble_mock,
+        )
+
+    def changing_station(self):
+        # 96 reads 4 at the first ask and 5 at the second; 97 reads 7. The
+        # first answer takes 0.45 s against a 0.3 s timeout, so 96 is asked
+        # again; the second answer lands 0.25 s after the second ask.
+        ble_mock = ChangingLateMock(
+            latency=0.25, first=[0.45], register=PACK_NUM_REGISTER, new_value=5
+        )
+        ble_mock.add_r_int(PACK_NUM_REGISTER, 4)
+        ble_mock.add_r_int(PACK_NUM_REGISTER + 1, 7)
+        return ble_mock
+
+    async def read_both(self, reader, stray_seconds):
+        """Read 96, note how long that took and what the drain did, read 97."""
+        with patch.object(device_reader, "RESPONSE_TIMEOUT_SECONDS", 0.3), patch.object(
+            device_reader, "RETRY_PAUSE_SECONDS", 0
+        ), patch.object(device_reader, "STRAY_ANSWER_SECONDS", stray_seconds):
+            started = asyncio.get_running_loop().time()
+            first = await reader.read_locked(
+                [ReadableRegisters(PACK_NUM_REGISTER, 1)], raw=True
+            )
+            elapsed = asyncio.get_running_loop().time() - started
+            drained = reader.link_stats.drained
+            discarded = reader.link_stats.discarded
+            repeats = reader.link_stats.repeats
+            second = await reader.read_locked(
+                [ReadableRegisters(PACK_NUM_REGISTER + 1, 1)], raw=True
+            )
+        return first, second, elapsed, drained, discarded, repeats
+
+    async def test_a_differing_second_answer_is_discarded(self):
+        # The duplicate filter cannot cover this: the register changed between
+        # the asks, so the second answer (5) is not a repeat of the first (4).
+        ble_mock = self.changing_station()
+        reader = self.make_reader(ble_mock)
+
+        with self.assertLogs(reader.logger, level="DEBUG") as logs:
+            first, second, elapsed, drained, discarded, _ = await self.read_both(
+                reader, stray_seconds=3
+            )
+
+        self.assertEqual(first, {PACK_NUM_REGISTER: b"\x00\x04"})
+        self.assertEqual(second, {PACK_NUM_REGISTER + 1: b"\x00\x07"})
+        self.assertEqual((drained, discarded), (1, 1))
+        discards = [line for line in logs.output if "Discarded a second answer" in line]
+        self.assertEqual(len(discards), 1)
+        # 01 03 02 0005 + CRC: the answer to the second ask, with the new value.
+        self.assertIn("0103020005", discards[0])
+        # Caught, so the drain ends early instead of waiting out the window.
+        self.assertLess(elapsed, 2)
+        await asyncio.gather(*ble_mock.tasks)
+
+    async def test_without_the_drain_the_next_read_takes_the_second_answer(self):
+        # The same station with the drain switched off: 97 silently reads the
+        # 5 meant for 96. This is what the test above guards against.
+        ble_mock = self.changing_station()
+        reader = self.make_reader(ble_mock)
+
+        async def no_drain(registers):
+            pass
+
+        reader._drain_stray_answer = no_drain
+
+        first, second, _, _, _, _ = await self.read_both(reader, stray_seconds=3)
+
+        self.assertEqual(first, {PACK_NUM_REGISTER: b"\x00\x04"})
+        self.assertEqual(second, {PACK_NUM_REGISTER + 1: b"\x00\x05"})
+        await asyncio.gather(*ble_mock.tasks)
+
     async def test_second_answer_is_not_taken_by_the_next_request(self):
-        # The reader waits 0.3 s. The first answer takes 0.45 s, so the read is
-        # asked again; that second ask is answered too (0.25 s later), while
-        # the next request of the same size is already waiting. That answer
-        # must not end up as the value of the next register.
+        # The first answer takes 0.45 s against a 0.3 s timeout, so the read is
+        # asked again; that ask is answered too, 0.25 s later, while the next
+        # request of the same size is already waiting for it.
         ble_mock = LateMock(latency=0.25, first=[0.45])
         ble_mock.add_r_int(PACK_NUM_REGISTER, 4)
         ble_mock.add_r_int(PACK_NUM_REGISTER + 1, 7)
@@ -151,12 +268,17 @@ class TestSecondAnswerToARetry(unittest.IsolatedAsyncioTestCase):
             first = await reader.read_locked(
                 [ReadableRegisters(PACK_NUM_REGISTER, 1)], raw=True
             )
+            stats = (reader.link_stats.drained, reader.link_stats.discarded)
             second = await reader.read_locked(
                 [ReadableRegisters(PACK_NUM_REGISTER + 1, 1)], raw=True
             )
 
         self.assertEqual(first, {PACK_NUM_REGISTER: b"\x00\x04"})
         self.assertEqual(second, {PACK_NUM_REGISTER + 1: b"\x00\x07"})
+        # Both answers are the same bytes here, so the duplicate filter drops
+        # the second one and the drain has nothing to discard: it only keeps
+        # the next request from going out while that answer is in the air.
+        self.assertEqual(stats, (1, 0))
         await asyncio.gather(*ble_mock.tasks)
 
     async def test_no_wait_when_the_first_ask_was_answered(self):
@@ -180,6 +302,72 @@ class TestSecondAnswerToARetry(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(values, {PACK_NUM_REGISTER: b"\x00\x04"})
         self.assertEqual(drained, [])
+        self.assertEqual(reader.link_stats.drained, 0)
+        await asyncio.gather(*ble_mock.tasks)
+
+    async def test_a_second_answer_identical_to_the_first_is_swallowed(self):
+        # The register did not change, so the second answer is byte for byte the
+        # first and the duplicate filter drops it rather than the drain. The
+        # repeats counter is what shows a second answer arrived at all.
+        ble_mock = LateMock(latency=0.25, first=[0.45])
+        ble_mock.add_r_int(PACK_NUM_REGISTER, 4)
+        ble_mock.add_r_int(PACK_NUM_REGISTER + 1, 7)
+        reader = self.make_reader(ble_mock)
+
+        first, second, elapsed, drained, discarded, repeats = await self.read_both(
+            reader, stray_seconds=1
+        )
+
+        self.assertEqual(first, {PACK_NUM_REGISTER: b"\x00\x04"})
+        self.assertEqual(second, {PACK_NUM_REGISTER + 1: b"\x00\x07"})
+        self.assertEqual((drained, discarded), (1, 0))
+        self.assertEqual(repeats, 1)
+        # The filter caught it, but the window still ran.
+        self.assertGreaterEqual(elapsed, 1)
+        await asyncio.gather(*ble_mock.tasks)
+
+    async def test_a_repeating_station_holds_the_drain_for_the_full_window(self):
+        # The AP300 re-delivers key exchange frames, but no station has been
+        # seen repeating a poll answer, so this gap is modelled. A drain that
+        # stopped at the first duplicate would leave a later repeat to be taken
+        # as the next request's answer.
+        ble_mock = LateMock(latency=0.25, first=[0.45], repeats=1, repeat_gap=0.65)
+        ble_mock.add_r_int(PACK_NUM_REGISTER, 4)
+        ble_mock.add_r_int(PACK_NUM_REGISTER + 1, 7)
+        reader = self.make_reader(ble_mock)
+
+        first, second, elapsed, drained, discarded, repeats = await self.read_both(
+            reader, stray_seconds=1
+        )
+
+        self.assertEqual(first, {PACK_NUM_REGISTER: b"\x00\x04"})
+        # The repeats land 0.65s after their answers, later than any short
+        # quiet period would wait, so it is the full window that keeps 97
+        # reading its own 7 rather than the 4 meant for 96.
+        self.assertEqual(second, {PACK_NUM_REGISTER + 1: b"\x00\x07"})
+        self.assertEqual((drained, discarded), (1, 0))
+        self.assertGreaterEqual(repeats, 2)
+        self.assertGreaterEqual(elapsed, 1)
+        await asyncio.gather(*ble_mock.tasks)
+
+    async def test_a_drain_with_nothing_incoming_still_waits_the_full_window(self):
+        # Nothing arrives at all: the drain has no evidence either way, so it
+        # runs the whole STRAY_ANSWER_SECONDS rather than assuming the station
+        # is silent. This is the case the repeats counter cannot cover.
+        ble_mock = OneAnswerOnlyMock(latency=0.25, first=[0.45])
+        ble_mock.add_r_int(PACK_NUM_REGISTER, 4)
+        ble_mock.add_r_int(PACK_NUM_REGISTER + 1, 7)
+        reader = self.make_reader(ble_mock)
+
+        first, second, elapsed, drained, discarded, repeats = await self.read_both(
+            reader, stray_seconds=1
+        )
+
+        self.assertEqual(first, {PACK_NUM_REGISTER: b"\x00\x04"})
+        self.assertEqual(second, {PACK_NUM_REGISTER + 1: b"\x00\x07"})
+        self.assertEqual((drained, discarded), (1, 0))
+        self.assertEqual(repeats, 0)
+        self.assertGreaterEqual(elapsed, 1)
         await asyncio.gather(*ble_mock.tasks)
 
 
@@ -260,7 +448,9 @@ class TestReaderValidation(unittest.IsolatedAsyncioTestCase):
         ble_mock = ScriptedMock(deaf=True)
         ble_mock.add_r_int(PACK_NUM_REGISTER, 4)
 
-        with patch.object(device_reader, "RESPONSE_TIMEOUT_SECONDS", 0.2):
+        with patch.object(device_reader, "RESPONSE_TIMEOUT_SECONDS", 0.2), patch.object(
+            device_reader, "STRAY_ANSWER_SECONDS", 0
+        ):
             reader, values = await self._read_pack_num(ble_mock)
             self.assertIsNone(values)
 

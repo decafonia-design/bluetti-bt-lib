@@ -3,6 +3,7 @@ import re
 from .ac2a import AC2A
 from .ac2p import AC2P
 from .ac50b import AC50B
+from .ac50p import AC50P
 from .ac60 import AC60
 from .ac60p import AC60P
 from .ac70 import AC70
@@ -30,16 +31,19 @@ from .ep600 import EP600
 from .ep760 import EP760
 from .ep800 import EP800
 from .ep2000 import EP2000
+from .fp import FP
 from .handsfree1 import Handsfree1
 from .handsfree2 import Handsfree2
 from .pr30v2 import PR30V2
 from .pr100v2 import PR100V2
 
-# Add new device classes here
+# Add new device classes here and to DEVICE_NAME_RE, or they are never
+# recognised.
 DEVICES = {
     "AC2A": AC2A,
     "AC2P": AC2P,
     "AC50B": AC50B,
+    "AC50P": AC50P,
     "AC60": AC60,
     "AC60P": AC60P,
     "AC70": AC70,
@@ -67,22 +71,32 @@ DEVICES = {
     "EP760": EP760,
     "EP800": EP800,
     "EP2000": EP2000,
+    "FP": FP,
     "Handsfree 1": Handsfree1,
     "Handsfree 2": Handsfree2,
     "PR30V2": PR30V2,
     "PR100V2": PR100V2,
 }
 
-# Spellings that reach us without being the key the device is registered
-# under. The Elite 200 V2 is registered as "Elite 200 V2" because that is the
-# string it reports in its type register and advertises over BLE. The HA
-# config flow stores only the capitals and digits of a name, which leaves
-# "E200V2" and hands that to build_device.
+# Spellings that reach us but are not the DEVICES key, so build_device would
+# miss them. Assumes the HA config flow stores a name as only its capitals
+# and digits: "Elite 200 V2" arrives as "E200V2", "Handsfree 1" as "H1".
 DEVICE_ALIASES = {
     "E200V2": "Elite 200 V2",
+    # The type register reports it spaced, the class is registered tight.
+    "CHARGER 2": "CHARGER2",
+    "H1": "Handsfree 1",
+    "H2": "Handsfree 2",
 }
 
-# Prefixes of all currently supported devices
+# Accepted device names, matched against "<name><serial>" -- a bare "AC60"
+# does not match. Covers every DEVICES key and every DEVICE_ALIASES entry
+# except H1 and H2.
 DEVICE_NAME_RE = re.compile(
-    r"^(AC2A|AC2P|AC50B|AC60|AC60P|AC70|AC70P|AC180|AC180T|AC180P|AC200L|AC200M|AC200PL|AC300|AC500|AP300|CHARGER\s?2|EB3A|EL10|EL100mini|EL100V2|Elite\s200\sV2|E200V2|EL300|EL30V2|EP500|EP500P|EP600|EP760|EP800|EP2000|Handsfree\s[12]|PR30V2|PR100V2)(\d+)$"
+    r"^(AC2A|AC2P|AC50B|AC50P|AC60|AC60P|AC70|AC70P|AC180|AC180T|AC180P|AC200L|AC200M|AC200PL|AC300|AC500|AP300|CHARGER ?2|EB3A|EL10|EL100mini|EL100V2|Elite 200 V2|E200V2|EL300|EL30V2|EP500|EP500P|EP600|EP760|EP800|EP2000|FP|Handsfree [12]|PR30V2|PR100V2)(\d+)$"
 )
+
+# Normalised Handsfree names, used only by build_device. DEVICE_NAME_RE also
+# checks BLE names and type registers, where "H1" plus digits could match
+# unrelated data in register 110.
+NORMALISED_NAME_RE = re.compile(r"^(H[12])(\d+)$")

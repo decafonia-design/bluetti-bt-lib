@@ -8,8 +8,9 @@ from bluetti_bt_lib.fields import (
     DecimalField,
     EnumField,
     SelectField,
-    StringField,
     SerialNumberField,
+    SharedRegisterControlField,
+    StringField,
     UIntField,
     FieldName,
     SwitchField,
@@ -46,12 +47,6 @@ class TestBluettiDevice(unittest.TestCase):
 
         with self.assertRaises(NotImplementedError):
             device.get_full_registers_range()
-
-        with self.assertRaises(NotImplementedError):
-            device.get_device_type_registers()
-
-        with self.assertRaises(NotImplementedError):
-            device.get_device_sn_registers()
 
         with self.assertRaises(NotImplementedError):
             device.get_iot_version()
@@ -103,6 +98,27 @@ class TestBluettiDevice(unittest.TestCase):
         self.assertEqual(command.address, 150)
         self.assertEqual(command.value, 1)
 
+    def test_a_switch_write_only_takes_a_bool(self):
+        fields = [
+            SwitchField(FieldName.CTRL_AC, 150),
+        ]
+
+        device = BluettiDevice(fields)
+
+        for value, raw in ((True, 1), (False, 0)):
+            with self.subTest(value=value):
+                command = device.build_write_command(FieldName.CTRL_AC.value, value)
+                self.assertEqual((command.address, command.value), (150, raw))
+
+        # The field already says a bool is the only value it takes, so the
+        # write says so too. Left to truthiness, 2, -1, 1.0 and "true" would
+        # all reach the station as ON and None, "" and [] as OFF.
+        for value in (0, 1, 2, -1, 1.0, "true", "", [], None):
+            with self.subTest(value=value):
+                self.assertIsNone(
+                    device.build_write_command(FieldName.CTRL_AC.value, value)
+                )
+
     def test_build_write_command_not_writeable(self):
         fields = [
             BoolField(FieldName.CTRL_DC, 160),
@@ -132,12 +148,10 @@ class TestBluettiDevice(unittest.TestCase):
         self.assertIsInstance(polling_registers[0], ReadableRegisters)
         self.assertIsInstance(polling_registers[1], ReadableRegisters)
 
-        # Check if sorted correctly by address
         self.assertEqual(polling_registers[0].starting_address, 150)
         self.assertEqual(polling_registers[1].starting_address, 2011)
 
-        # The identity fields are only asked for once per connection, so they
-        # are blocked out separately rather than riding along every cycle.
+        # The identity fields go to the startup list, asked once per connection.
         startup_registers = device.get_startup_registers()
         self.assertEqual(len(startup_registers), 2)
         self.assertEqual(startup_registers[0].starting_address, 100)
@@ -221,6 +235,71 @@ class TestBluettiDevice(unittest.TestCase):
         self.assertEqual(blocks[0].starting_address, 100)
         self.assertEqual(blocks[0].quantity, 12)
         self.assertEqual(blocks[1].starting_address, 113)
+
+    def test_per_device_limits_widen_the_merge(self):
+        # A profile whose station answers longer reads can ask for more
+        # registers per request, which trades a round trip for a longer answer.
+        fields = [
+            UIntField(FieldName.AC_OUTPUT_POWER, 38),
+            UIntField(FieldName.AC_OUTPUT_MODE, 70),
+            UIntField(FieldName.INTERNAL_AC_VOLTAGE, 71),
+            UIntField(FieldName.INTERNAL_AC_FREQUENCY, 74),
+            UIntField(FieldName.AC_INPUT_VOLTAGE, 77),
+            UIntField(FieldName.AC_INPUT_FREQUENCY, 80),
+        ]
+
+        narrow = BluettiDevice(fields=fields)
+        self.assertEqual(
+            [(b.starting_address, b.quantity) for b in narrow.get_polling_registers()],
+            [(38, 1), (70, 8), (80, 1)],
+        )
+
+        class WideDevice(BluettiDevice):
+            max_poll_block = 16
+            max_poll_gap = 8
+
+        wide = WideDevice(fields=fields)
+        self.assertEqual(
+            [(b.starting_address, b.quantity) for b in wide.get_polling_registers()],
+            [(38, 1), (70, 11)],
+        )
+
+    def test_pack_count_leaves_the_cycle_only_when_slots_can_be_walked(self):
+        # A cycle that is not walking the slots has no other use for the
+        # installed pack count, so it stops paying for a request of its own. A
+        # profile that declares pack fields but no slots cannot walk them at
+        # all, so there the count stays in the cycle.
+        fields = [
+            UIntField(FieldName.BATTERY_SOC, 43),
+            UIntField(FieldName.PACK_NUM, 96),
+        ]
+        pack_fields = [DecimalField(FieldName.PACK_VOLTAGE, 98, 2)]
+
+        walkable = BluettiDevice(fields=fields, pack_fields=pack_fields, max_packs=4)
+        self.assertEqual(
+            [(b.starting_address, b.quantity) for b in walkable.get_polling_registers()],
+            [(43, 1), (96, 1)],
+        )
+        self.assertEqual(
+            [
+                (b.starting_address, b.quantity)
+                for b in walkable.get_packless_polling_registers()
+            ],
+            [(43, 1)],
+        )
+        self.assertEqual(
+            [f.name for f in walkable.pack_count_fields], [FieldName.PACK_NUM.value]
+        )
+
+        no_slots = BluettiDevice(fields=fields, pack_fields=pack_fields, max_packs=0)
+        self.assertEqual(
+            [
+                (b.starting_address, b.quantity)
+                for b in no_slots.get_packless_polling_registers()
+            ],
+            [(43, 1), (96, 1)],
+        )
+        self.assertEqual(no_slots.pack_count_fields, [])
 
     def test_infrequent_fields_split_out_of_the_cycle(self):
         # Identity, firmware and the Wi-Fi name only change when someone
@@ -328,3 +407,42 @@ class TestBluettiDevice(unittest.TestCase):
 
         self.assertEqual(len(device.get_select_fields()), 1)
         self.assertEqual(len(device.get_sensor_fields()), 1)
+
+
+class TestRequiresReadModifyWrite(unittest.TestCase):
+    """Which writes a caller cannot build on its own.
+
+    A caller that only has a field name asks here, so the answer comes from the
+    field rather than from a list of names someone has to keep current.
+    """
+
+    STATES = {0x1234: (False, False), 0x2345: (True, False)}
+
+    def setUp(self):
+        self.device = BluettiDevice(
+            fields=[
+                SharedRegisterControlField(
+                    FieldName.CTRL_AC, 200, self.STATES, state_index=0
+                ),
+                SharedRegisterControlField(
+                    FieldName.CTRL_DC, 200, self.STATES, state_index=1
+                ),
+                SwitchField(FieldName.CTRL_CHARGING_MODE, 180),
+            ],
+            pack_fields=[],
+            max_packs=0,
+        )
+
+    def test_both_halves_of_a_shared_word_are_included(self):
+        for name in (FieldName.CTRL_AC.value, FieldName.CTRL_DC.value):
+            with self.subTest(name=name):
+                self.assertTrue(self.device.requires_read_modify_write(name))
+
+    def test_an_ordinary_switch_is_not(self):
+        self.assertFalse(
+            self.device.requires_read_modify_write(FieldName.CTRL_CHARGING_MODE.value)
+        )
+
+    def test_a_field_the_device_does_not_have_is_not(self):
+        self.assertFalse(self.device.requires_read_modify_write("ctrl_ac_on"))
+        self.assertFalse(self.device.requires_read_modify_write(""))

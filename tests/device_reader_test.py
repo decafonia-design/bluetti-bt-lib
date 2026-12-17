@@ -216,8 +216,8 @@ class TestDeviceReader(unittest.IsolatedAsyncioTestCase):
         self.ble_mock.write_gatt_char = write_drops_connection
         self.assertIsNone(await reader.read([ReadableRegisters(36, 1)]))
 
-        # Simulate recovery: once the connection works again the reader
-        # must re-subscribe the notifier and read normally.
+        # Once the connection works again, the reader has to re-subscribe the
+        # notifier and read normally.
         self.ble_mock.write_gatt_char = original_write
 
         data = await reader.read([ReadableRegisters(36, 1)])
@@ -328,6 +328,46 @@ class TestDeviceReader(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(self.ble_mock.reads)
         self.assertIn((36, 8), self.ble_mock.reads)
+
+    async def test_pack_count_is_asked_for_once_when_slots_are_not_walked(self):
+        # A cycle that is not walking the slots has no use for the installed
+        # pack count beyond reporting it, so it is asked for once per connection
+        # instead of costing a request of its own every cycle.
+        self.ble_mock.add_r_int(96, 2)
+        reader = self.build_reader(PackStation())
+
+        first = await reader.read(include_packs=False)
+        self.assertIn((96, 1), self.ble_mock.reads)
+        self.assertEqual(first.get(FieldName.PACK_NUM.value), 2)
+
+        self.ble_mock.reads.clear()
+
+        second = await reader.read(include_packs=False)
+        self.assertNotIn((96, 1), self.ble_mock.reads)
+        self.assertIn((36, 8), self.ble_mock.reads)
+        self.assertEqual(second.get(FieldName.PACK_NUM.value), 2)
+
+    @patch(
+        "bluetti_bt_lib.bluetooth.device_reader.PACK_SELECTOR_SETTLE_SECONDS",
+        0.01,
+    )
+    @patch(
+        "bluetti_bt_lib.bluetooth.device_reader.PACK_SELECTOR_EARLY_LOOK_SECONDS",
+        0.01,
+    )
+    async def test_pack_count_is_polled_again_on_a_walk_cycle(self):
+        # Register 96 feeds the walk, so a cycle that walks asks for it again
+        # rather than trusting the cached count.
+        self.ble_mock.add_r_int(96, 1)
+        self.ble_mock.add_r_int(98, 5220)  # pack voltage
+        self.ble_mock.add_r_int(99, 45)  # pack state of charge
+        reader = self.build_reader(PackStation())
+
+        await reader.read(include_packs=False)
+        self.ble_mock.reads.clear()
+
+        await reader.read(include_packs=True)
+        self.assertIn((96, 1), self.ble_mock.reads)
 
     @patch(
         "bluetti_bt_lib.bluetooth.device_reader.PACK_SELECTOR_SETTLE_SECONDS",

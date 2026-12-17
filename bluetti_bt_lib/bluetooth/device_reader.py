@@ -12,47 +12,54 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 from cryptography.exceptions import InvalidSignature
 
 from .encryption import BluettiEncryption, Message, MessageType, AES_BLOCK_SIZE
-from ..base_devices import BluettiDevice, STARTUP_FIELDS
+from .bleak_errors import describe_bleak_error
+from ..base_devices import BluettiDevice, STARTUP_FIELDS, PACK_COUNT_FIELDS
 from ..const import NOTIFY_UUID, WRITE_UUID
 from ..fields import FieldName
 from ..registers import ReadableRegisters, DeviceRegister
 from ..utils.privacy import mac_loggable
 
+# Asked once per connection and reported from cache afterwards. The pack count
+# only joins on cycles that are not walking the slots; see bluetti_device.
+_CACHED_FIELDS = STARTUP_FIELDS | PACK_COUNT_FIELDS
+
 # A station needs a moment after the pack selector is written before its pack
 # registers hold the data of the newly selected pack.
 PACK_SELECTOR_SETTLE_SECONDS = 3
 
-# A slot that holds a pack usually answers long before that wait is over, while
-# an empty slot needs all of it. Take an early look and only wait out the
-# remainder for a slot that came back empty, so a station with packs in most
-# of its slots does not pay the full settle on every one.
+# A slot that holds a pack usually answers before the wait is over, while an
+# empty one needs all of it: take an early look and only wait out the remainder
+# for a slot that came back empty.
 PACK_SELECTOR_EARLY_LOOK_SECONDS = 1
 
 # How long a single request waits for its answer.
 RESPONSE_TIMEOUT_SECONDS = 5
 
 # A read that goes unanswered is asked again before the cycle is given up. Only
-# a read is repeated: the answer to the first attempt, however late it lands,
-# is an answer to the same request, so it cannot end up filed under a different
-# register. A write carries no such guarantee and is never resent.
+# a read is repeated, never a write: a late answer to the first attempt is still
+# an answer to the same request, so it settles the read correctly.
 READ_ATTEMPTS = 2
 
 # A station that skipped a request usually skipped it because it was busy, so a
 # retry fired off immediately can land in the same busy moment.
 RETRY_PAUSE_SECONDS = 0.2
 
-# A read that was asked twice can be answered twice: the first answer settles
-# the request, the second one is still on its way. Sent on at once, the next
-# request of the same size would take that second answer for its own (a
-# Charger 2 filed the answer to 15584 under 15600, and that of 15600 under
-# 15626). So after a retried read the reader waits this long for the stray
-# answer, discarding it, before it asks anything else.
+# A read that was asked twice can be answered twice, and the next request of the
+# same size would take the second answer for its own. After a retried read the
+# reader waits this long for that stray answer to land and throws it away before
+# asking anything else; a differing answer ends the wait early. The value is not
+# tuned to measured station timings.
 STRAY_ANSWER_SECONDS = 3
 
 # How long a fresh connection gets to finish its key exchange. The device
 # starts the exchange on its own once notifications are on, so it normally
 # takes a second or two.
 HANDSHAKE_TIMEOUT_SECONDS = 20
+
+# A link kept by _resync_link() is resumed by the next connect(). After this
+# many resyncs in a row without a single answer it is dropped instead, so a
+# link the stack still reports as connected cannot hold the reader forever.
+MAX_RESYNCS_ON_ONE_LINK = 3
 
 # An answer this late is worth remembering when a later request fails: a station
 # that is about to stop answering usually starts by answering slowly.
@@ -61,6 +68,16 @@ SLOW_REQUEST_SECONDS = 1.5
 # How much of an unusable answer to quote in the log. Enough to tell a late
 # reply to an earlier request from noise.
 RX_SAMPLE_BYTES = 12
+
+# How many stray bytes to tolerate in front of an answer. Older towers (the
+# AC300 among them) slip a byte into the notify stream, shifting a complete
+# answer along so the buffer matches no request.
+STRAY_BYTES_TOLERATED = 4
+
+# How long to stay quiet about a read fault that has already been reported. A
+# station that misbehaves the same way every 45 minutes has a quirk, not a
+# problem: the held-back occurrences are counted and ride along on the warning.
+ABORT_REPORT_WINDOW_SECONDS = 3600
 
 
 class ResponseTimeout(Exception):
@@ -105,7 +122,8 @@ class LinkStats:
     aborted: str = ""
     """The request that went unanswered, when the cycle was cut short."""
     failure: str = ""
-    """How it went unanswered: silent, partial or mismatch."""
+    """How it went unanswered: silent, partial, mismatch, or session (the
+    encryption session was gone, so nothing could be asked)."""
     received: int = 0
     """Bytes the station sent about the request it did not answer."""
     sample: str = ""
@@ -116,6 +134,21 @@ class LinkStats:
     """Reads in this cycle that were sent a second time."""
     recovered: int = 0
     """Reads in this cycle that only answered on the second attempt."""
+    shifted: int = 0
+    """Answers rescued by dropping stray bytes from in front of the frame."""
+    drained: int = 0
+    """Waits for a stray second answer after a retried read (see
+    _drain_stray_answer), whether or not one arrived."""
+    discarded: int = 0
+    """Stray second answers the drain actually caught and threw away. A second
+    answer identical to the first is dropped earlier by the duplicate filter in
+    _notification_handler and is not counted here."""
+    repeats: int = 0
+    """Notifications dropped by that duplicate filter in this cycle. Only the
+    key exchange is known to repeat (the AP300 re-delivered 3 distinct pubkeys
+    25 times); 283 poll requests on that station produced none. It is also the
+    only sign that an identical second answer arrived, which is why a drain can
+    report discarded=0 and still have been needed."""
     abort_streak: int = 0
     """Cycles in a row that had an abort, not counting the one in progress."""
 
@@ -190,10 +223,16 @@ class DeviceReader:
         self.handshake_failed = False
         """Set when the key exchange cannot complete; only a reconnect fixes it."""
         self._startup_values: dict[str, Any] = {}
-        """Answers for the infrequent fields (bluetti_device.STARTUP_FIELDS).
-        They are asked for once per connection and reported from here for the
-        rest of it, so a consumer still sees the same keys every cycle."""
+        """Answers for the fields that are not asked for every cycle: the
+        infrequent ones (bluetti_device.STARTUP_FIELDS) and, on a cycle that is
+        not walking the pack slots, the pack count. They are asked for once per
+        connection and reported from here for the rest of it, so a consumer
+        still sees the same keys every cycle."""
         self._connected = False
+        self._resyncs = 0
+        """Resyncs since the kept link last answered (see MAX_RESYNCS_ON_ONE_LINK)."""
+        self._resynced_at = 0.0
+        """When the last resync gave up on a request (time.monotonic())."""
         self._answered = False
         """Whether this connection has answered a request yet. A station that
         is still waking tends to miss the first one, so that miss is logged
@@ -205,9 +244,18 @@ class DeviceReader:
         self._rx_unexpected = bytearray()
         self._cycle_aborted = False
         """Set when a read cycle ended in an abort, to carry the streak over."""
+        self._poll_cycle = False
+        """Whether the transaction in progress is a poll cycle rather than a
+        read on the writer's behalf. Decides who owns ``_cycle_aborted``."""
         self._retry_pending = False
         """Set while a read is being asked for a second time, so the answer can
         be counted as a recovery rather than a plain answer."""
+        self._fault = ""
+        """The kind of read fault last reported at WARNING."""
+        self._fault_reported_at = 0.0
+        """When that fault was reported, for the report window."""
+        self._fault_suppressed = 0
+        """Aborts of that kind held back since it was reported."""
         # MODBUS bytes and notification frames seen about the request in
         # flight, so a timeout can say whether the station stayed quiet or
         # answered something that was not usable. _rx_unexpected keeps the start
@@ -216,17 +264,43 @@ class DeviceReader:
 
     async def connect(self) -> bool:
         """Establish a persistent connection to the device.
-        
+
         Note: This method should be called while holding the polling_lock
         to avoid race conditions. The read() method handles this automatically.
         """
         if self._connected and self.client and self.client.is_connected:
             return True
 
+        new_link = False
         try:
             if self.ble_client:
                 self.device = None
+                self.client = self.ble_client
+            elif (
+                self.client is not None
+                and self.client.is_connected
+                and self._resyncs < MAX_RESYNCS_ON_ONE_LINK
+                and (
+                    self.encryption.is_ready_for_commands
+                    or not self.config.use_encryption
+                )
+            ):
+                # _resync_link() kept this link, and its encryption session,
+                # up on purpose. Resume it: a station that does not advertise
+                # while connected is not found by a new scan, and a second
+                # establish_connection() would stack a link on the live one.
+                # A lost session is not resumed: only a new link makes the
+                # peer issue a fresh challenge.
+                self.logger.debug("Resuming the kept connection")
             else:
+                if self.client is not None and self.client.is_connected:
+                    self.logger.debug(
+                        "Not resuming the kept connection (%d resyncs, session ready: %s), dropping it",
+                        self._resyncs,
+                        self.encryption.is_ready_for_commands,
+                    )
+                    await self._mark_disconnected()
+
                 # The device found by a scanner on an adapter carries that
                 # adapter in its BlueZ path, so the connection below goes out
                 # through the same adapter.
@@ -240,11 +314,8 @@ class DeviceReader:
                     self.logger.error("Device not found")
                     return False
 
-            self.logger.debug("Connecting to device")
+                self.logger.debug("Connecting to device")
 
-            if self.ble_client:
-                self.client = self.ble_client
-            else:
                 self.client = await establish_connection(
                     BleakClientWithServiceCache,
                     self.device,
@@ -252,14 +323,20 @@ class DeviceReader:
                     max_attempts=self.config.max_attempts,
                     **bluez_adapter_kwargs(self.config.adapter),
                 )
+                # A new link means a new key exchange: a session, buffer or
+                # duplicate filter left by the previous link must not make the
+                # handshake look finished or garble the peer's first frames.
+                self.encryption.reset()
+                self.encrypted_buffer.clear()
+                self.last_notification = None
+                self._resyncs = 0
+                # The startup fields belong to the link that answered them.
+                self._startup_values.clear()
+                new_link = True
 
-            # _notified_client tracks the client whose subscription is
-            # confirmed live. has_notifier records that a subscription
-            # exists (or may exist) on the current client so disconnect()
-            # can stop it even when start_notify() raised after already
-            # registering the callback. Because _notified_client is only
-            # set on success, a failed setup is retried by the next
-            # connect() instead of being skipped as already subscribed.
+            # has_notifier records that a subscription exists, or may exist, on
+            # the current client so disconnect() can stop it even when
+            # start_notify() raised after already registering the callback.
             if self.client is not self._notified_client:
                 self.has_notifier = True
                 await self.client.start_notify(
@@ -275,12 +352,30 @@ class DeviceReader:
                     await self._abandon_handshake()
                     return False
 
+            if not new_link:
+                # The request a resync gave up on may still be answered on this
+                # link, and an answer of the same size would pass for the next
+                # request's. Let it land, with nothing pending, before anything
+                # is sent again. The wait is bounded by the resync timestamp, so
+                # only a reconnect soon after a resync pays it.
+                quiet = (
+                    self._resynced_at
+                    + RESPONSE_TIMEOUT_SECONDS
+                    + STRAY_ANSWER_SECONDS
+                    - time.monotonic()
+                )
+                if quiet > 0:
+                    self.logger.debug(
+                        "Waiting %.1fs for a late answer before sending", quiet
+                    )
+                    await asyncio.sleep(quiet)
+
             self._connected = True
             self._answered = False
             return True
 
         except BleakError as err:
-            self.logger.warning("Bleak error during connect: %s", err)
+            self._log_link_fault("connect", err)
             await self._cleanup_failed_connect()
             return False
         except asyncio.CancelledError:
@@ -289,7 +384,11 @@ class DeviceReader:
             # instead of reporting it as an ordinary connection failure.
             await self._cleanup_failed_connect()
             raise
-        except BaseException as err:
+        except Exception as err:
+            # Exception, not BaseException: KeyboardInterrupt and SystemExit
+            # end the process, and GeneratorExit discards this coroutine. None
+            # of them is a connection failure, and awaiting teardown inside one
+            # turns the shutdown into "coroutine ignored GeneratorExit".
             self.logger.warning("Unknown error during connect: %s", err)
             await self._cleanup_failed_connect()
             return False
@@ -306,6 +405,14 @@ class DeviceReader:
         stack a second connection on top of a half-dead one.
         """
         self._connected = False
+        # The link may still be up (a BleakError on a live link, a supplied
+        # client): unsubscribe, or the next connect() subscribes a second time,
+        # which some backends (bleak-esphome) refuse for good.
+        if self.has_notifier and self.client and self.client.is_connected:
+            try:
+                await self.client.stop_notify(NOTIFY_UUID)
+            except Exception:
+                pass
         self.has_notifier = False
         self._notified_client = None
         self.encryption.reset()
@@ -418,6 +525,24 @@ class DeviceReader:
         self.encryption.reset()
         self.encrypted_buffer.clear()
         self.last_notification = None
+        # Like _mark_disconnected(): the infrequent fields belong to the
+        # connection that answered them, and this one is gone.
+        self._startup_values.clear()
+
+    async def _recover_from_timeout(self) -> None:
+        """Get the link ready for the next cycle after a request went unanswered.
+
+        Normally that is a resync. A lost encryption session cannot be resynced
+        though: only a new connection makes the peer issue a fresh challenge.
+        """
+        if self._session_lost():
+            await self._abandon_handshake()
+        else:
+            await self._resync_link()
+
+    def _session_lost(self) -> bool:
+        """Whether the link has no session left to carry a command."""
+        return self.config.use_encryption and not self.encryption.is_ready_for_commands
 
     async def _resync_link(self) -> None:
         """Reset the notification pipeline without dropping the connection.
@@ -431,8 +556,27 @@ class DeviceReader:
         device only restarts a handshake when the connection itself drops, so
         resetting the session over a live link would wedge the device. The
         connection is not ours to drop either when a client was supplied.
+
+        A retried read that does get an answer never comes here, although the
+        second answer to it may still be on its way; _drain_stray_answer()
+        catches that one instead. See its docstring for how the two relate.
         """
         self.logger.debug("Resyncing the notification pipeline")
+
+        if self._connected:
+            # Once per failure: the pack selector restore and read() can both
+            # resync after the same one.
+            self._resyncs += 1
+        # Before anything that awaits: a second cancel there must still leave
+        # the next read() to reconnect rather than send over this link as is.
+        self._connected = False
+        self._resynced_at = time.monotonic()
+        if self.client is not None and not self.client.is_connected:
+            # The link is already gone, and its session with it. A client its
+            # owner brings back up needs a new key exchange, and the startup
+            # fields are asked for again on it.
+            self.encryption.reset()
+            self._startup_values.clear()
 
         self.current_registers = None
         self.notify_response = bytearray()
@@ -448,35 +592,45 @@ class DeviceReader:
             self.has_notifier = False
             self._notified_client = None
 
-        self._connected = False
-
     async def disconnect(self):
-        """Clean up the reader's notification and connection state."""
+        """Clean up the reader's notification and connection state.
+
+        Exception-safe for the reason DeviceWriter.disconnect() documents: a
+        backend that has already dropped the link raises things bleak does
+        not wrap, and an exception escaping here left _connected set over a
+        subscription that was already gone. Ownership is unchanged -- a
+        caller-supplied ble_client is still never disconnected here.
+        """
         async with self.polling_lock:
-            if self.has_notifier and self.client:
-                try:
-                    await self.client.stop_notify(NOTIFY_UUID)
-                    self.logger.debug("Stopped notifier")
-                except Exception:
-                    pass
-                self.has_notifier = False
-                self._notified_client = None
+            try:
+                if self.has_notifier and self.client:
+                    try:
+                        await self.client.stop_notify(NOTIFY_UUID)
+                        self.logger.debug("Stopped notifier")
+                    except Exception as err:
+                        self.logger.debug("Failed to unsubscribe: %s", err)
+                    self.has_notifier = False
+                    self._notified_client = None
 
-            # Only disconnect clients created and managed by this reader.
-            # A supplied ble_client belongs to the caller.
-            if (
-                self.ble_client is None
-                and self.client
-                and self.client.is_connected
-            ):
-                await self.client.disconnect()
-                self.logger.debug("Disconnected from device")
-
-            self.encryption.reset()
-            self.encrypted_buffer.clear()
-            self.last_notification = None
-            self._connected = False
-            self._startup_values.clear()
+                # Only disconnect clients created and managed by this reader.
+                # A supplied ble_client belongs to the caller.
+                if (
+                    self.ble_client is None
+                    and self.client
+                    and self.client.is_connected
+                ):
+                    try:
+                        await self.client.disconnect()
+                        self.logger.debug("Disconnected from device")
+                    except Exception as err:
+                        # Normal on a link the stack already dropped.
+                        self.logger.debug("Failed to disconnect: %s", err)
+            finally:
+                self.encryption.reset()
+                self.encrypted_buffer.clear()
+                self.last_notification = None
+                self._connected = False
+                self._startup_values.clear()
 
     async def _read_uint16(self, address: int) -> int | None:
         """Read one uint16 register, or None when the answer is too short."""
@@ -521,13 +675,14 @@ class DeviceReader:
         except Exception as err:
             # The walk's own failure is the one worth reporting, so do not let a
             # failed repair replace it. Do drop the desynced pipeline though:
-            # the answer to this write may still turn up.
+            # the answer to this write may still turn up. Or the session is
+            # what failed, and only a new link brings one back.
             self.logger.debug(
                 "Could not restore pack selector register %s: %s",
                 selector_register,
                 err,
             )
-            await self._resync_link()
+            await self._recover_from_timeout()
 
     async def _read_pack(
         self, pack: int, pack_registers: List[ReadableRegisters], raw: bool
@@ -595,18 +750,8 @@ class DeviceReader:
             # pack_slots key is reported, so the consumer can tell that this
             # cycle said nothing about the slots rather than finding them empty.
             pack_registers = []
-
-        if only_registers is None:
-            # The infrequent fields are only asked for until this connection
-            # has answered them. A field that never parses stays in the cycle,
-            # so a broken read is retried rather than remembered as missing.
-            pending = [
-                f
-                for f in self.bluetti_device.startup_fields
-                if f.name not in self._startup_values
-            ]
-            if pending:
-                registers = registers + self.bluetti_device.coalesce_fields(pending)
+            # Register 96 only feeds that walk; see PACK_COUNT_FIELDS.
+            registers = self.bluetti_device.get_packless_polling_registers()
 
         parsed_data: dict = {}
 
@@ -633,6 +778,31 @@ class DeviceReader:
                         )
                         await self._abandon_handshake()
                         return None
+
+                    if only_registers is None:
+                        # A field that never parses stays in the cycle, so a
+                        # broken read is retried rather than remembered as
+                        # missing. Decided after the link is up: whoever held the
+                        # lock, or connect() itself, may have dropped the
+                        # connection, and the cache with it.
+                        pending = [
+                            f
+                            for f in self.bluetti_device.startup_fields
+                            if f.name not in self._startup_values
+                        ]
+                        if not include_packs:
+                            # The pack count left the cycle above, so it is
+                            # asked for once here too; see PACK_COUNT_FIELDS.
+                            pending += [
+                                f
+                                for f in self.bluetti_device.pack_count_fields
+                                if f.name not in self._startup_values
+                            ]
+                        if pending:
+                            registers = (
+                                registers
+                                + self.bluetti_device.coalesce_fields(pending)
+                            )
 
                     self._begin_cycle()
 
@@ -661,14 +831,13 @@ class DeviceReader:
                         # they arrive: a cycle that fails further down should
                         # not lose them and ask for all of them again.
                         for name, value in parsed.items():
-                            if name in STARTUP_FIELDS:
+                            if name in _CACHED_FIELDS:
                                 self._startup_values[name] = value
 
-                    # Register 96 counts the packs that are installed, but it
-                    # does not say which slots they occupy: an AC300 holding
-                    # packs in slots 2, 3 and 4 still reports 3. So the walk
-                    # covers every slot the station can hold, and stops early
-                    # once the reported number of packs have answered.
+                    # Register 96 counts the installed packs but does not say
+                    # which slots they occupy -- an AC300 with packs in slots 2,
+                    # 3 and 4 still reports 3 -- so the walk covers every slot
+                    # and stops once that many have answered.
                     installed = parsed_data.get(FieldName.PACK_NUM.value)
                     if not isinstance(installed, int) or installed < 0:
                         # Profile without a pack_num field, or a bad reading.
@@ -700,10 +869,6 @@ class DeviceReader:
                                 self.bluetti_device.get_pack_selector(pack),
                             )
 
-                            # We need to wait for the powerstation to populate all
-                            # registers, but a loaded slot is usually ready before
-                            # that wait is over: look early, and only wait out the
-                            # remainder for a slot that came back empty.
                             early_look = min(
                                 PACK_SELECTOR_EARLY_LOOK_SECONDS,
                                 PACK_SELECTOR_SETTLE_SECONDS,
@@ -754,31 +919,36 @@ class DeviceReader:
 
             except ResponseTimeout as err:
                 # Stop here rather than sending more commands: the answer to
-                # this request may still arrive and would be read as the answer
-                # to the next one, which is how a register ends up holding the
-                # value of a different register.
-                self._log_timeout("Read aborted: %s%s", err, self._cycle_note())
-                await self._resync_link()
+                # this request may still arrive and be taken for the answer to
+                # the next one.
+                self._log_abort(err)
+                await self._recover_from_timeout()
                 return None
             except TimeoutError:
                 self.logger.warning("Timeout")
+                # Cut short mid-request like a cancelled read: the answer may
+                # still arrive, so the link is resynced the same way.
+                await self._resync_link()
                 return None
             except BleakError as err:
-                self.logger.warning("Bleak error: %s", err)
+                self._log_link_fault("read", err)
                 # Connection may be lost: drop all per-connection state so
                 # the next read() reconnects with a fresh client, notifier
                 # and encryption handshake.
                 await self._mark_disconnected()
                 return None
             except asyncio.CancelledError:
-                # External cancellation (e.g. HA reload/unload); the
-                # connection state is now uncertain, so drop it and let
-                # the cancellation propagate. The timeout above is
-                # converted to TimeoutError by async_timeout before it
-                # can reach this handler.
-                await self._mark_disconnected()
+                # External cancellation (e.g. HA reload/unload, or a caller's
+                # wait_for). A request may be half answered, so resync: that
+                # unsubscribes, which discards the late answer, and keeps a
+                # live link and its session usable. If the link is gone the
+                # next connect() finds out. The reader's own timeout arrives
+                # as TimeoutError instead and is resynced above.
+                await self._resync_link()
                 raise
-            except BaseException as err:
+            except Exception as err:
+                # Exception, not BaseException: an interrupted or discarded
+                # read is not a fault to report as a missing answer.
                 self.logger.warning("Unknown error %s", err)
                 return None
 
@@ -790,7 +960,6 @@ class DeviceReader:
                 for name, value in self._startup_values.items():
                     parsed_data.setdefault(name, value)
 
-            # Check if dict is empty
             if not parsed_data:
                 return None
 
@@ -818,7 +987,9 @@ class DeviceReader:
                     await self._abandon_handshake()
                     return None
 
-                self._begin_cycle()
+                # Not a poll cycle: this is a read on the writer's behalf, so
+                # it gets fresh counters without owning the abort streak.
+                self._begin_cycle(poll_cycle=False)
 
                 for register in only_registers:
                     body = register.parse_response(
@@ -838,48 +1009,118 @@ class DeviceReader:
             # Same reasoning as read(): a write verification read-back that
             # gets no valid answer must not be followed by another command on
             # a link that may still be carrying a late answer.
-            self._log_timeout("Read aborted: %s%s", err, self._cycle_note())
-            await self._resync_link()
+            self._log_abort(err)
+            await self._recover_from_timeout()
             return None
         except TimeoutError:
             self.logger.warning("Timeout reading selected registers")
+            await self._resync_link()
             return None
         except BleakError as err:
-            self.logger.warning("Bleak error reading selected registers: %s", err)
+            self._log_link_fault("read of selected fields", err)
             # Same recovery path as read(): the next read/read_locked()
             # reconnects from scratch.
             await self._mark_disconnected()
             return None
         except asyncio.CancelledError:
-            await self._mark_disconnected()
+            # Same as read(): resync rather than forget a link that may be up.
+            await self._resync_link()
             raise
-        except BaseException as err:
+        except Exception as err:
+            # Exception, not BaseException: an interrupted or discarded read
+            # is not a fault to report as a missing answer.
             self.logger.warning("Error reading selected registers: %s", err)
             return None
 
         return parsed_data or None
 
-    def _log_timeout(self, message: str, *args: Any) -> None:
-        """Report a request that went unanswered.
+    def _report_fault(self, kind: str) -> tuple[int, str]:
+        """Decide how loudly to report a link fault of this kind.
 
-        The first request on a fresh connection is the one a waking station
-        tends to miss, which is normal and not worth a warning. Once the
-        connection has been answering, a missing answer is news.
+        A fault that repeats is a property of that station rather than news, so
+        the first of a kind warns and the rest are held back for
+        ABORT_REPORT_WINDOW_SECONDS, counted, and mentioned by the next warning.
+        Returns the level to log at and any tally to append.
         """
+        now = time.monotonic()
+        if (
+            kind == self._fault
+            and now - self._fault_reported_at < ABORT_REPORT_WINDOW_SECONDS
+        ):
+            self._fault_suppressed += 1
+            return logging.DEBUG, ""
+
+        held = self._fault_suppressed
+        self._fault, self._fault_reported_at = kind, now
+        self._fault_suppressed = 0
+        extra = f" [{held} more the same way since the last warning]" if held else ""
+        return logging.WARNING, extra
+
+    def _log_link_fault(self, what: str, err: BaseException) -> None:
+        """Report a Bleak failure on the link, once per kind of failure.
+
+        The link is being torn down and rebuilt either way, so the line says
+        what the station did and that the next poll will try again. Repeats of
+        the same failure go quiet for a while.
+        """
+        note = describe_bleak_error(err)
+        level, extra = self._report_fault(f"bleak {what}: {note}")
         self.logger.log(
-            logging.WARNING if self._answered else logging.DEBUG, message, *args
+            level,
+            "BLE %s failed: %s; the link will be rebuilt on the next poll%s",
+            what,
+            note,
+            extra,
         )
 
-    def _begin_cycle(self) -> None:
-        """Start counting a new read cycle.
+    def _log_abort(self, err: ResponseTimeout) -> None:
+        """Report a read cycle that was cut short, once per fault.
 
-        The abort streak carries over: a station that fails the same way cycle
+        One line carries both the request that timed out and the cycle that
+        was given up on. A link that has never answered yet stays quiet: a
+        station that is still waking misses its first request, which is
+        normal.
+        """
+        kind = self.link_stats.failure or "unknown"
+        if self._answered:
+            level, extra = self._report_fault(kind)
+        else:
+            level, extra = logging.DEBUG, ""
+
+        detail = f": {err.detail}" if err.detail else ""
+        self.logger.log(
+            level,
+            "Read aborted: no valid response to %s within %ss"
+            " (client connected: %s)%s; the rest of this poll was skipped,"
+            " and the values stay as they were until the next poll%s%s",
+            err.registers,
+            RESPONSE_TIMEOUT_SECONDS,
+            self.client.is_connected if self.client else False,
+            detail,
+            self._cycle_note(),
+            extra,
+        )
+
+    def _begin_cycle(self, poll_cycle: bool = True) -> None:
+        """Start counting a new transaction on the wire.
+
+        ``poll_cycle`` separates a full poll from a read the writer does on its
+        own behalf, such as a read-back or a read-modify-write. Only polls are
+        counted in the abort streak: a station that fails the same way cycle
         after cycle is a different fault from one that drops an occasional
-        request, and a single log line cannot tell them apart.
+        request. An auxiliary read must neither consume the streak, which
+        would hide a recurring fault, nor add to it, which would blame the
+        next poll for a fault it never had. Each kind keeps its own counters.
         """
         stats = self.link_stats
-        stats.abort_streak = stats.abort_streak + 1 if self._cycle_aborted else 0
-        self._cycle_aborted = False
+        # Assigned every transaction so an abort is attributed to whoever is
+        # really reading.
+        self._poll_cycle = poll_cycle
+        if poll_cycle:
+            stats.abort_streak = (
+                stats.abort_streak + 1 if self._cycle_aborted else 0
+            )
+            self._cycle_aborted = False
         stats.requests = 0
         stats.answered = 0
         stats.slowest = 0.0
@@ -891,7 +1132,21 @@ class DeviceReader:
         stats.attempts = 0
         stats.retried = 0
         stats.recovered = 0
+        stats.shifted = 0
+        stats.drained = 0
+        stats.discarded = 0
+        stats.repeats = 0
         self._retry_pending = False
+
+    def _note_cycle_abort(self) -> None:
+        """Mark the poll cycle in progress as aborted.
+
+        Called wherever a request goes unanswered, once the wire evidence has
+        been recorded. An auxiliary read is not a cycle, so its abort is left
+        out of the streak -- it is still logged in full, with the same detail.
+        """
+        if self._poll_cycle:
+            self._cycle_aborted = True
 
     def _record_answer(self, registers: DeviceRegister, elapsed: float) -> None:
         """Note a request that was answered, and how long it took."""
@@ -912,16 +1167,34 @@ class DeviceReader:
             # go quiet usually answers late first.
             self.logger.debug("Slow answer to %s: %.1fs", registers, elapsed)
 
-    def _rx_sample(self) -> str:
-        """The start of whatever arrived about the request in flight, hex.
+    def _rx_buffer(self) -> bytes:
+        """Whatever arrived about the request in flight, whole.
 
         A frame that was recognised as an answer to something else is thrown
         away as soon as it is spotted, so fall back to the copy kept for it.
         """
-        pending = bytes(self.notify_response[:RX_SAMPLE_BYTES])
+        pending = bytes(self.notify_response)
         if pending:
-            return pending.hex()
-        return bytes(self._rx_unexpected[:RX_SAMPLE_BYTES]).hex()
+            return pending
+        return bytes(self._rx_unexpected)
+
+    def _rx_sample(self) -> str:
+        """The start of whatever arrived about the request in flight, hex."""
+        return self._rx_buffer()[:RX_SAMPLE_BYTES].hex()
+
+    def _shifted_start(self, registers: DeviceRegister, buffer: bytes) -> int:
+        """How many stray bytes sit in front of an unfinished answer.
+
+        Returns 0 when the buffer is not a shifted answer that could still be
+        completed. This is the in-progress form of the shift loop in
+        _notification_handler(): that one needs a whole frame to check the CRC,
+        this one only needs the header, so a frame whose tail is still on the way
+        can be recognised before it is thrown away.
+        """
+        for junk in range(1, STRAY_BYTES_TOLERATED + 1):
+            if registers.is_partial_response(buffer[junk:]):
+                return junk
+        return 0
 
     def _rx_state(self, registers: DeviceRegister) -> tuple[str, str]:
         """Sort out what the station sent about a request it did not answer.
@@ -944,6 +1217,15 @@ class DeviceReader:
                 "partial",
                 f"the station sent {self._rx_bytes} of {expected} bytes in "
                 f"{self._rx_frames} frame(s) then stopped ({sample})",
+            )
+
+        junk = self._shifted_start(registers, self._rx_buffer())
+        if junk:
+            return (
+                "misaligned",
+                f"the station's answer to this request arrived {junk} byte(s) "
+                f"out of place and stopped after {self._rx_bytes - junk} of "
+                f"{expected} bytes ({sample})",
             )
 
         return (
@@ -976,13 +1258,12 @@ class DeviceReader:
     async def _async_send_command(self, registers: DeviceRegister) -> bytes:
         """Send a command and return its validated response.
 
-        A read that goes unanswered is asked again before the cycle is given up
-        on. That is what a station like the AC300 needs: it drops a request now
-        and then, then answers the next cycle as though nothing had happened, so
-        the only thing the first attempt cost was a whole cycle of data. Only a
-        read is asked twice. A late answer to the first attempt is still an
-        answer to the same request, so the retry cannot file a value under the
-        wrong register the way resending anything else would.
+        Only a read is asked twice, because a station like the AC300 drops a
+        request now and then and answers the next cycle as though nothing had
+        happened. A late answer to the first attempt is still an answer to the
+        same request, so it settles the read correctly; the answer to the other
+        attempt may still be on its way, and _drain_stray_answer() keeps it
+        away from the next request.
 
         Raises ResponseTimeout when no valid answer arrives in time; the caller
         must then stop using this connection. A MODBUS exception answer (for
@@ -994,6 +1275,16 @@ class DeviceReader:
         attempt = 0
         while True:
             attempt += 1
+            if self._session_lost():
+                # Session lost mid-cycle (an InvalidSignature resets it):
+                # nothing sent over this link can be answered before a new key
+                # exchange, so there is no point asking twice.
+                stats = self.link_stats
+                stats.aborted = str(registers)
+                stats.failure = "session"
+                self._note_cycle_abort()
+                raise ResponseTimeout(registers, "encryption session lost")
+
             try:
                 response = await self._send_once(
                     registers, attempt, attempt == attempts
@@ -1002,9 +1293,11 @@ class DeviceReader:
                 if attempt == attempts:
                     raise
 
-                self.link_stats.retried += 1
-                self._retry_pending = True
-                await asyncio.sleep(RETRY_PAUSE_SECONDS)
+                if not self._session_lost():
+                    # A lost session gives up on the next pass instead.
+                    self.link_stats.retried += 1
+                    self._retry_pending = True
+                    await asyncio.sleep(RETRY_PAUSE_SECONDS)
                 continue
 
             if attempt > 1:
@@ -1015,22 +1308,55 @@ class DeviceReader:
         """Let the second answer to a retried read land while nothing is pending.
 
         With no request in flight the notification handler only collects what
-        arrives, so the stray answer cannot settle a later request. Stops as
-        soon as an answer of this size is in, or after STRAY_ANSWER_SECONDS when
-        the station never sends one.
+        arrives, so the stray answer cannot settle a later request. The wait
+        ends as soon as an answer of this size is in, or after
+        STRAY_ANSWER_SECONDS when the station never sends one.
+
+        A second answer that is byte for byte the first one never reaches the
+        buffer: the duplicate filter in _notification_handler drops it because
+        last_notification still holds the first answer. Only a differing answer
+        is collected here and ends the wait early; an identical one costs the
+        full window, which is what keeps it away from the next request.
+
+        Stopping as soon as the filter reports a duplicate is not safe: the
+        filter cannot tell a repeat of the first answer from a genuine second
+        one, and a repeat can land after any quiet period shorter than the
+        station's repeat gap, where the next request would take it for its own
+        answer. See test_a_repeating_station_holds_the_drain_for_the_full_window.
+        Stopping early would need a quiet period longer than every repeat gap
+        the station has, and none has been measured. No station is known to
+        repeat a read answer -- the Apex 300 repeats its key exchange frames,
+        not its poll answers -- so the full wait is unchallenged, not confirmed.
+
+        _resync_link() deals with the same hazard when a read is given up on:
+        it drops the receive state and the notification subscription so the
+        next connect() starts clean. This drain covers the case the retry
+        opened, where the read succeeded and the link stays as it is. Whether
+        toggling the subscription alone would stop a delayed answer is not
+        established, so the drain does not rely on it. Keep the two in step.
         """
+        self.link_stats.drained += 1
         self.notify_response = bytearray()
         size = registers.response_size()
-        deadline = time.monotonic() + STRAY_ANSWER_SECONDS
+        started = time.monotonic()
+        deadline = started + STRAY_ANSWER_SECONDS
 
         while len(self.notify_response) < size and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
 
         if self.notify_response:
+            self.link_stats.discarded += 1
             self.logger.debug(
-                "Discarded a second answer to %s: %s",
+                "Discarded a second answer to %s after %.2fs: %s",
                 registers,
+                time.monotonic() - started,
                 bytes(self.notify_response[:RX_SAMPLE_BYTES]).hex(),
+            )
+        else:
+            self.logger.debug(
+                "No differing second answer to %s within %ss",
+                registers,
+                STRAY_ANSWER_SECONDS,
             )
         self.notify_response = bytearray()
 
@@ -1059,21 +1385,16 @@ class DeviceReader:
 
         command_bytes = bytes(registers)
 
-        # Encrypt command
         if self.config.use_encryption is True:
-            if not self.encryption.is_ready_for_commands:
-                return bytes()
             command_bytes = self.encryption.aes_encrypt(
                 command_bytes, self.encryption.secure_aes_key, None
             )
 
         try:
-            # Make request
             await self.client.write_gatt_char(WRITE_UUID, command_bytes)
 
             self.logger.debug("Request sent (%s)", registers)
 
-            # Wait for response
             res = await asyncio.wait_for(
                 self.notify_future, timeout=RESPONSE_TIMEOUT_SECONDS
             )
@@ -1081,15 +1402,15 @@ class DeviceReader:
             self.logger.debug("Got response (%d bytes)", len(res))
 
             self._answered = True
+            self._resyncs = 0
             self._record_answer(registers, time.monotonic() - sent_at)
 
             return cast(bytes, res)
         except BleakError:
-            # A failed GATT write/notify almost always means the
-            # connection is gone. Propagate it so the caller's
-            # BleakError handler can drop the dead connection and
-            # reconnect on the next poll; swallowing it here would
-            # leave _connected stuck at True forever.
+            # The GATT write or notify failed, which almost always means the
+            # connection is gone. Let it reach the caller's handler so the dead
+            # link is dropped and rebuilt; swallowing it here would leave
+            # _connected stuck at True.
             raise
         except asyncio.TimeoutError:
             # No valid answer to this request. The GATT link can still look
@@ -1113,9 +1434,11 @@ class DeviceReader:
             stats.failure = kind
             stats.received = self._rx_bytes
             stats.sample = self._rx_sample()
-            self._cycle_aborted = True
+            self._note_cycle_abort()
 
-            self._log_timeout(
+            # The warning is the caller's, which can say what the abort cost;
+            # this is the detail line that goes with it.
+            self.logger.debug(
                 "No valid response to %s within %ss (client connected: %s): %s",
                 registers,
                 RESPONSE_TIMEOUT_SECONDS,
@@ -1162,20 +1485,24 @@ class DeviceReader:
             self.handshake_failed = True
             return False
 
+    def _kex_context(self, kind: str) -> str:
+        """Name the link a key exchange frame arrived on, for the checksum log."""
+        return f"{type(self.bluetti_device).__name__} {self.mac} {kind}"
+
     async def _notification_handler(self, _: int, data: bytearray):
-        """Handle bt data."""
+        """Sort an incoming notification into key exchange or MODBUS data."""
         self.logger.debug("Got new data (%d bytes)", len(data))
 
-        # Some stations (the Apex 300 among them) deliver every frame two or
-        # three times, and retry the key exchange until they see our answer.
-        # Replying to a repeat makes a second local keypair, so the peer ends
-        # up sharing a secret with a key we threw away: the handshake is
-        # confirmed on both sides and the device then ignores every command.
-        # A half-assembled answer is exempt, because its next chunk has to be
-        # kept even when it looks exactly like the chunk before it.
+        # Drop a notification that repeats the previous one. This exists for the
+        # key exchange: answering a repeat twice makes a second local keypair,
+        # so the peer shares a secret with a key we threw away, the handshake is
+        # confirmed on both sides, and the device then ignores every command.
+        # A half-assembled answer is exempt: its next chunk has to be kept even
+        # when it looks exactly like the chunk before it.
         notification = bytes(data)
         if notification == self.last_notification and not self.notify_response:
             self.logger.debug("Duplicate notification ignored")
+            self.link_stats.repeats += 1
             return
         self.last_notification = notification
 
@@ -1183,13 +1510,14 @@ class DeviceReader:
             message = Message(data)
 
             if message.is_pre_key_exchange:
-                message.verify_checksum()
+                message.verify_checksum(self._kex_context("plaintext"))
 
                 try:
                     message_type = message.type
-                except ValueError:
-                    # Unknown frame. bleak runs this callback as a detached
-                    # task, so raising here is silent and the read hangs.
+                except (ValueError, IndexError):
+                    # Unknown type byte, or a frame too short to carry one.
+                    # bleak runs this callback as a detached task, so raising
+                    # here is silent and the read hangs.
                     self.logger.warning("Unknown key exchange message type")
                     return
 
@@ -1244,16 +1572,26 @@ class DeviceReader:
                     self.encryption.aes_decrypt(complete_message, key, iv)
                 )
             except ValueError as e:
+                # ValueError covers everything aes_decrypt() can raise here: its
+                # own block-alignment check and cryptography's complaints about
+                # a key or IV of the wrong size. A TypeError for a missing key is
+                # not reachable -- getKeyIv() returns either the unsecure key,
+                # always 16 bytes from hexxor(), or the secure key from the ECDH
+                # exchange, and the guard above closes the only window where
+                # the unsecure key is still None, with no await in between.
+                # The clear() is belt-and-braces: this frame was already taken
+                # out of the buffer before the decrypt.
                 self.logger.error("Decryption failed: %s", e)
                 self.encrypted_buffer.clear()
                 return
 
             if decrypted.is_pre_key_exchange:
-                decrypted.verify_checksum()
+                decrypted.verify_checksum(self._kex_context("decrypted"))
 
                 try:
                     decrypted_type = decrypted.type
-                except ValueError:
+                except (ValueError, IndexError):
+                    # Unknown type byte, or a frame too short to carry one.
                     self.logger.warning("Unknown key exchange message type")
                     return
 
@@ -1279,12 +1617,19 @@ class DeviceReader:
                         peer_pubkey_response = self.encryption.msg_peer_pubkey(
                             decrypted
                         )
-                    except InvalidSignature:
-                        # Almost always a stale IV: drop the session and let
-                        # the next connection restart the exchange rather than
-                        # leaving the link wedged.
+                    except (InvalidSignature, ValueError) as err:
+                        # A bad signature is almost always a stale IV. A
+                        # ValueError comes from the check rather than the crypto:
+                        # the frame is not the 128 bytes a signed pubkey needs,
+                        # or the pubkey inside it will not parse. Neither can be
+                        # salvaged, and raising here would be lost -- bleak runs
+                        # this callback as a detached task, leaving the read to
+                        # time out on a link that could never carry a command.
+                        # Drop the session and let the next connection restart
+                        # the exchange.
                         self.logger.warning(
-                            "Peer pubkey signature rejected, reconnecting"
+                            "Peer pubkey rejected (%s), reconnecting",
+                            str(err) or "bad signature",
                         )
                         self.encryption.reset()
                         self.encrypted_buffer.clear()
@@ -1306,10 +1651,8 @@ class DeviceReader:
                 # A key exchange frame is never MODBUS data.
                 return
 
-            # Handle as message
             data = decrypted.buffer
 
-        # Save data
         self.notify_response.extend(data)
 
         # Keep track of what the station sends while a request is in flight, so
@@ -1357,11 +1700,48 @@ class DeviceReader:
             self.notify_future.set_result(response)
             return
 
+        # A stray byte in front of a real answer shifts it along, so the buffer
+        # is longer than the answer and nothing lines up. Drop the junk and
+        # re-check: it still has to pass length, slave address, function code,
+        # byte count and CRC. Only a shift that leaves exactly one answer behind
+        # counts, so a buffer holding two frames is still discarded.
+        for junk in range(1, STRAY_BYTES_TOLERATED + 1):
+            shifted = response[junk:]
+            if len(shifted) != size or not registers.is_valid_response(shifted):
+                continue
+
+            self.logger.debug(
+                "Recovered the answer to %s by dropping %d stray byte(s) (%s)",
+                registers,
+                junk,
+                response[:junk].hex(),
+            )
+            self.link_stats.shifted += 1
+            self.notify_future.set_result(shifted)
+            return
+
         # Not the answer to this request: a late answer to an earlier one, a
         # write acknowledgement, or a corrupted frame. A function 03 answer
         # carries no register address, so length plus byte count is the only
         # thing to go on. Discard it and keep waiting; if no valid answer
         # follows, the request times out and the read is aborted.
+        #
+        # One shape is worth keeping: a shifted answer whose tail is still on
+        # the way. The stray byte pushes the answer along, so the buffer reaches
+        # the expected length before the answer is complete and the shift loop
+        # above cannot use it yet. Keeping it lets the next notification finish
+        # the frame; discarding here loses a whole cycle of data.
+        junk = self._shifted_start(registers, response)
+        if junk:
+            self.logger.debug(
+                "Keeping %d byte(s): %d stray byte(s) in front of an"
+                " unfinished answer to %s",
+                len(response),
+                junk,
+                registers,
+            )
+            return
+
         self.logger.debug(
             "Discarding response that does not match %s: %s",
             registers,

@@ -33,18 +33,22 @@ class BaseDeviceV2(BluettiDevice):
     def get_full_registers_range(self) -> List[ReadableRegisters]:
         return [ReadableRegisters(i, 10) for i in range(0, 20000, 10)]
 
-    def get_device_type_registers(self) -> List[ReadableRegisters]:
-        return [
-            ReadableRegisters(110, 6),
-        ]
-
-    def get_device_sn_registers(self) -> List[ReadableRegisters]:
-        return [
-            ReadableRegisters(116, 4),
-        ]
-
     def get_iot_version(self) -> int:
         return 2
 
+    # V2 pack polling is off, so both pack methods below are commented out
+    # rather than deleted; that is why EP600, the only V2 profile with pack
+    # fields, keeps max_packs at 0. Both have to come back together --
+    # uncommenting one is not enough to enable the walk -- along with
+    # WriteableRegister in the ..registers import above.
+    #
+    # Neither is tested. The selector address was guessed twice and confirmed
+    # neither time. get_pack_selector_register() is inherited from
+    # BluettiDevice, which reports None for "no bank selector", so the reader
+    # would not save and restore the bank either. devices/ep600.py has the
+    # checklist for resuming.
     # def get_pack_selector(self, pack: int) -> WriteableRegister:
-    #     return WriteableRegister(7000, pack)  # TODO test
+    #     return WriteableRegister(7000, pack)
+    #
+    # def get_pack_selector_register(self) -> int:
+    #     return 7000

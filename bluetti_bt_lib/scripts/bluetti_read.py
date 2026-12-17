@@ -3,10 +3,12 @@
 import argparse
 import asyncio
 import logging
+import sys
 
 from ..bluetooth.device_reader import DeviceReader, DeviceReaderConfig
 from ..utils.device_builder import build_device
 from ..fields import FieldName, get_unit
+from .compat import strip_switch_values
 
 
 async def async_read_device(
@@ -50,7 +52,10 @@ def start():
         "-t", "--type", type=str, help="Type of the powerstation (AC70 f.ex.)"
     )
     parser.add_argument(
-        "-e", "--encryption", type=bool, help="Add this if encryption is needed"
+        "-e",
+        "--encryption",
+        action="store_true",
+        help="Add this if encryption is needed",
     )
     parser.add_argument(
         "-a",
@@ -58,7 +63,7 @@ def start():
         type=str,
         help="Bluetooth adapter to use (BlueZ name, e.g. hci1); default adapter if omitted",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(strip_switch_values(sys.argv[1:]))
 
     if args.mac is None or args.type is None:
         parser.print_help()
@@ -66,6 +71,8 @@ def start():
 
     logging.basicConfig(level=logging.WARNING)
 
+    extra = {"adapter": args.adapter} if args.adapter else {}
+
     asyncio.run(
-        async_read_device(args.mac, args.type, args.encryption, args.adapter)
+        async_read_device(args.mac, args.type, args.encryption, **extra)
     )

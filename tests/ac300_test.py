@@ -21,9 +21,8 @@ class TestAC300(unittest.TestCase):
 
     def test_power_generation_reads_register_41(self):
         # Register 41 is the generated-energy counter (kWh, only ever
-        # increasing). Register 43 is the SOC: reading it as
-        # power_generation made the sensor track stored energy and
-        # decrease on discharge, breaking HA's total_increasing state
+        # increasing); 43 is the SOC. Reading the SOC as power_generation made
+        # the sensor decrease on discharge, breaking HA's total_increasing state
         # class.
         gen = next(
             f for f in self.device.fields if f.name == "power_generation"
@@ -31,19 +30,48 @@ class TestAC300(unittest.TestCase):
         self.assertEqual(gen.address, 41)
 
     def test_polling_blocks(self):
-        # One request per field put the AC300 at 28 reads plus two per pack
-        # slot, which is most of a poll cycle on the radio. Neighbouring
-        # main registers are read together instead; the pack reads stay as
-        # they were.
+        # One request per field cost the AC300 28 reads plus two per pack slot.
+        # Neighbouring main registers are read together instead, and the pack
+        # reads stay as they were. This profile merges harder than the default
+        # limits allow.
         blocks = self.device.get_polling_registers()
-        self.assertEqual(len(blocks), 7)
+        self.assertEqual(
+            [(b.starting_address, b.quantity) for b in blocks],
+            [(36, 8), (70, 11), (86, 11), (3001, 16)],
+        )
 
-        # The identity and firmware registers are not part of the cycle; they
-        # are read once per connection (see STARTUP_FIELDS).
+        # A block covers a range, so the merge has to leave no field outside
+        # one, or a wider block would silently drop it from the cycle.
+        covered = set()
+        for block in blocks:
+            covered.update(
+                range(block.starting_address, block.starting_address + block.quantity)
+            )
+        for field in self.device.polling_fields:
+            self.assertTrue(
+                all(
+                    address in covered
+                    for address in range(field.address, field.address + field.size)
+                ),
+                f"{field.name} is not covered by a polling request",
+            )
+
+        # Identity and firmware registers leave the cycle and are read once per
+        # connection (see STARTUP_FIELDS).
         startup = self.device.get_startup_registers()
         self.assertEqual(len(startup), 2)
         self.assertEqual(startup[0].starting_address, 10)
         self.assertEqual(startup[1].starting_address, 17)
+
+        # A cycle that is not walking the pack slots does not ask for the pack
+        # count, which is the only thing holding 89-95 onto the 86 block.
+        self.assertEqual(
+            [
+                (b.starting_address, b.quantity)
+                for b in self.device.get_packless_polling_registers()
+            ],
+            [(36, 8), (70, 11), (86, 3), (3001, 16)],
+        )
 
         pack_blocks = self.device.get_pack_polling_registers()
         self.assertEqual(len(pack_blocks), 2)
@@ -53,9 +81,8 @@ class TestAC300(unittest.TestCase):
         self.assertEqual(pack_blocks[1].quantity, 1)
 
     def test_soc_range_takes_the_default_verification_window(self):
-        # The SOC range thresholds used to declare a longer delay because the
-        # old write check was one read-back after a fixed pause. The window
-        # retries inside itself now, so they need nothing special.
+        # The writer's window retries inside itself, so these thresholds need
+        # no delay of their own.
         start = next(
             f for f in self.device.fields if f.name == "soc_range_start"
         )
@@ -95,9 +122,8 @@ class TestAC300(unittest.TestCase):
 
     def test_switches_take_the_default_verification_window(self):
         # The tower is slower than the newer stations to show a control write in
-        # its own register, and how much slower varies from write to write. That
-        # is what the writer's re-read window is for, so the switches need no
-        # delay of their own: a fixed pause could never cover the slow writes.
+        # its own register, and by an amount that varies per write, so the
+        # writer's re-read window waits rather than a fixed pause.
         switches = self.device.get_switch_fields()
         self.assertEqual(len(switches), 4)
         for field in switches:
@@ -105,8 +131,6 @@ class TestAC300(unittest.TestCase):
                 self.assertIsNone(field.verification_delay)
 
     def test_other_profiles_take_the_default_switch_delay(self):
-        # No profile needs a switch delay of its own, slow tower included: the
-        # writer's window is what covers a station that lags.
         for device_cls in (EL100V2, AC500):
             switches = device_cls().get_switch_fields()
             self.assertTrue(switches)

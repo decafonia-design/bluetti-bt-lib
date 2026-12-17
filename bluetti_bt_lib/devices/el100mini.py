@@ -7,6 +7,7 @@ from ..fields import (
     NumberField,
     SelectField,
     SwitchField,
+    OneWaySwitchField,
     DecimalField,
     VersionField,
     SwapStringField,
@@ -36,10 +37,14 @@ class EL100mini(BaseDeviceV2):
                 SwitchField(FieldName.CTRL_GRID_CHARGE_ON, 2008),
                 SwitchField(FieldName.CTRL_AC, 2011),
                 SwitchField(FieldName.CTRL_DC, 2012),
+                # Power off: no standby on this model either, so 2013 only
+                # shuts it down. Word 1 confirmed on an Elite 100 V2; the
+                # control is the same here, so it was not swept separately.
+                # Already inside the 2005+10 block.
+                OneWaySwitchField(FieldName.CTRL_POWER_OFF, 2013, action_value=1),
                 SwitchField(FieldName.CTRL_ECO_DC, 2014),
                 SelectField(FieldName.CTRL_ECO_TIME_MODE_DC, 2015, EcoMode),
-                # Same eco thresholds as the other Elite portables: 5-20 W DC,
-                # 10-40 W AC.
+                # Eco auto-off thresholds, ranged as the app does.
                 NumberField(FieldName.CTRL_ECO_MIN_POWER_DC, 2016, 1, 5, 20, 1),
                 SwitchField(FieldName.CTRL_ECO_AC, 2017),
                 SelectField(FieldName.CTRL_ECO_TIME_MODE_AC, 2018, EcoMode),

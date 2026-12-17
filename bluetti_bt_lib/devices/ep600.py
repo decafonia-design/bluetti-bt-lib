@@ -5,11 +5,13 @@ from ..fields import (
     NumberField,
     DecimalField,
     SwapStringField,
-    SerialNumberField,
-    VersionField,
     SwitchField,
     BoolField,
 )
+
+# Only the disabled pack fields at the end of this file use these. Uncomment
+# together with those fields, not before.
+# from ..fields import SerialNumberField, VersionField
 
 
 class EP600(BaseDeviceV2):
@@ -25,13 +27,13 @@ class EP600(BaseDeviceV2):
                 DecimalField(FieldName.PV_S2_CURRENT, 1222, 1),
                 UIntField(FieldName.SM_P1_POWER, 1228),
                 DecimalField(FieldName.SM_P1_VOLTAGE, 1229, 1),
-                UIntField(FieldName.SM_P1_CURRENT, 1230, 1),
+                DecimalField(FieldName.SM_P1_CURRENT, 1230, 1),
                 UIntField(FieldName.SM_P2_POWER, 1236),
                 DecimalField(FieldName.SM_P2_VOLTAGE, 1237, 1),
-                UIntField(FieldName.SM_P2_CURRENT, 1238, 1),
+                DecimalField(FieldName.SM_P2_CURRENT, 1238, 1),
                 UIntField(FieldName.SM_P3_POWER, 1244),
                 DecimalField(FieldName.SM_P3_VOLTAGE, 1245, 1),
-                UIntField(FieldName.SM_P3_CURRENT, 1246, 1),
+                DecimalField(FieldName.SM_P3_CURRENT, 1246, 1),
                 DecimalField(FieldName.GRID_FREQUENCY, 1300, 1),
                 UIntField(FieldName.GRID_P1_POWER, 1313),
                 DecimalField(FieldName.GRID_P1_VOLTAGE, 1314, 1),
@@ -76,13 +78,24 @@ class EP600(BaseDeviceV2):
                 DecimalField(FieldName.GRID_FREQ_MAX_VALUE, 2438, 2),
                 SwapStringField(FieldName.WIFI_NAME, 12002, 16),
             ],
-            [
-                SwapStringField(FieldName.PACK_TYPE, 6101, 6),
-                SerialNumberField(FieldName.PACK_SN, 6107),
-                VersionField(FieldName.PACK_VER_BCU, 6175),
-                VersionField(FieldName.PACK_VER_BMU, 6178),
-                VersionField(FieldName.PACK_VER_SAFETY_MOD, 6181),
-                VersionField(FieldName.PACK_VER_HV_MOD, 6184),
-            ],
+            # Battery pack fields: disabled and untested. BaseDeviceV2 has no
+            # pack selector -- its override is commented out, with the address
+            # guessed at 3001 and later 7000 and never confirmed -- so
+            # max_packs has to stay 0 and the reader never walks the slots.
+            #
+            # To resume: confirm the selector register against a real EP600,
+            # implement BaseDeviceV2.get_pack_selector() and
+            # get_pack_selector_register(), restore the two imports at the top
+            # of this file, and uncomment the list below together with
+            # max_packs. None of these addresses has been read from a live
+            # EP600.
+            # [
+            #     SwapStringField(FieldName.PACK_TYPE, 6101, 6),
+            #     SerialNumberField(FieldName.PACK_SN, 6107),
+            #     VersionField(FieldName.PACK_VER_BCU, 6175),
+            #     VersionField(FieldName.PACK_VER_BMU, 6178),
+            #     VersionField(FieldName.PACK_VER_SAFETY_MOD, 6181),
+            #     VersionField(FieldName.PACK_VER_HV_MOD, 6184),
+            # ],
             # max_packs=2,
         )

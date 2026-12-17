@@ -12,6 +12,10 @@ from .SerialNumberField import *
 from .StringField import *
 from .SwapStringField import *
 from .SwitchField import *
+from .SwitchField3IsOff import *
+from .SharedRegisterControlField import *
+from .PulseSwitchField import *
+from .OneWaySwitchField import *
 from .UIntField import *
 from .NumberField import *
 from .VersionField import *

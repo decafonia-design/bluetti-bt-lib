@@ -1,11 +1,11 @@
 import struct
 
 from ..base_devices import BaseDeviceV2
-from ..bluetooth import ReadableRegisters
 from ..enums import ChargingPriority, ReverseChargingMode
 from ..fields import (
     SelectField,
     SwitchField,
+    SharedRegisterControlField,
     FieldName,
     UIntField,
     DecimalField,
@@ -13,7 +13,24 @@ from ..fields import (
     SerialNumberField,
     SignedDecimalField,
 )
-from ..registers import WriteableRegister
+
+
+# Charger 2 registers not exposed as fields.
+#
+# 15514 follows the system switch; its function is unknown.
+#
+# 15596 mirrors 15600; 15599 mirrors 15603. Poll 15600-15603: block reads
+# starting at 15599 fail, although individual reads of 15599 succeed.
+#
+# Tentative interpretations: 15598/15602 = 50; 15604 = 240 (24.0 V system
+# threshold); 15605 = 126 (starter battery turn-on); 15606 = 300 and
+# 15608 = 900 (power limits); 15610 = 125 and 15611 = 112 (starter battery
+# low-voltage cutoff and recovery).
+#
+# 15613 = 0x1AAA; appears to use 2-bit pairs like 15600, meanings unknown.
+# 15634 = 2 (Elite 300 preset) or 3 (custom voltage); other values unknown.
+# 15651 is the unit's maximum rated output and the app's charging power limit.
+# It is a static hardware rating, so is not polled.
 
 
 # Register 15600 contains both the system state and silent charging state.
@@ -26,30 +43,13 @@ CHARGER2_CONTROL_STATES = {
 }
 
 
-class Charger2ControlField(SwitchField):
-    """Decode one boolean control from Charger 2 register 15600."""
+class Charger2ControlField(SharedRegisterControlField):
+    """One boolean half of Charger 2 register 15600."""
 
     def __init__(self, name: FieldName, address: int, state_index: int):
-        super().__init__(name, address)
-        self.state_index = state_index
-
-    def parse(self, data: bytes) -> bool:
-        value = struct.unpack("!H", data)[0]
-
-        try:
-            state = CHARGER2_CONTROL_STATES[value]
-        except KeyError:
-            raise ValueError(
-                f"Unexpected Charger 2 control value: 0x{value:04X}"
-            ) from None
-
-        return state[self.state_index]
-
-    def is_writeable(self) -> bool:
-        return True
-
-    def allowed_write_type(self, value) -> bool:
-        return isinstance(value, bool)
+        super().__init__(
+            name, address, CHARGER2_CONTROL_STATES, state_index=state_index
+        )
 
 
 class Charger2SystemSwitchField(Charger2ControlField):
@@ -66,11 +66,9 @@ class Charger2SilentChargingField(Charger2ControlField):
         super().__init__(name, address, state_index=1)
 
 
-# Register 15626 holds the reverse charging (starter battery) settings.
-# Low two bits: 0b01 = on, 0b10 = off, the same pairs as in 15600.
-# High byte: the selected mode, kept while reverse charging is off.
-# Seen on a Charger 2: 0x0169 trickle on, 0x0269 pulse on, 0x0469 top-up on,
-# 0x046A top-up selected but off, 0x016A trickle selected but off.
+# 15626: reverse charging switch in bits 0-1, mode in the high byte.
+# Preserve bits 2-7 of the low byte (0x68) when writing.
+# The mode defaults to top-up even when reverse charging is off.
 REVERSE_CHARGING_ON = 0b01
 REVERSE_CHARGING_OFF = 0b10
 
@@ -191,6 +189,10 @@ class Charger2ChargingPriorityField(SelectField):
 
 
 class CHARGER2(BaseDeviceV2):
+    # A gap of 6 combines 15620 and 15626 in one poll block. 15631 remains
+    # separate because the default maximum block size is 10.
+    max_poll_gap = 6
+
     def __init__(self):
         super().__init__(
             [
@@ -210,7 +212,10 @@ class CHARGER2(BaseDeviceV2):
                 SignedDecimalField(
                     FieldName.B_IO_POWER, 15546, 0, multiplier=-1
                 ),
-                UIntField(FieldName.BATTERY_SOC, 15584),
+                # 15584 mirrors the SOC of the connected station; 0-100 excludes
+                # the unavailable value (0xFFFF) and misaddressed block
+                # responses.
+                UIntField(FieldName.BATTERY_SOC, 15584, min=0, max=100),
 
                 DecimalField(FieldName.B_ALT_VOLTAGE, 15539, 1),
                 # Starter battery side: positive while the vehicle (alternator)
@@ -218,6 +223,15 @@ class CHARGER2(BaseDeviceV2):
                 # charging feeds the starter battery.
                 SignedDecimalField(FieldName.B_ALT_CURRENT, 15540, 2),
                 SignedDecimalField(FieldName.B_ALT_IO_POWER, 15542, 0),
+
+                # The app's charging settings. The app writes both and nothing
+                # here does, because they decide what the Charger 2 pushes into
+                # the station.
+                DecimalField(FieldName.CHARGING_VOLTAGE, 15603, 1),
+                # Charging Power in W, unscaled. With a station model preset
+                # selected this may hold the preset's own maximum rather than a
+                # figure the owner chose.
+                UIntField(FieldName.CHARGING_POWER, 15620),
 
                 Charger2SystemSwitchField(
                     FieldName.CTRL_SYSTEM_ON_OFF,
@@ -246,6 +260,8 @@ class CHARGER2(BaseDeviceV2):
                 SwapStringField(FieldName.DEVICE_TYPE, 15500, 6),
                 SerialNumberField(FieldName.DEVICE_SN, 15506),
             ],
+            # V2's common fields put type, SN and SOC at 110, 116 and 102; this
+            # station answers at 15500, 15506 and 15584 instead.
             include_common_fields=False,
         )
 
@@ -265,13 +281,3 @@ class CHARGER2(BaseDeviceV2):
             )
 
         return super().build_write_command(name, value)
-
-    def get_device_type_registers(self):
-        return [
-            ReadableRegisters(15500, 6),
-        ]
-
-    def get_device_sn_registers(self):
-        return [
-            ReadableRegisters(15506, 4),
-        ]

@@ -12,6 +12,13 @@ from ..enums import OutputMode, DisplayMode, UpsMode, SplitPhaseMode
 
 
 class EP500(BaseDeviceV1):
+    # Same merge limits as the AC300; see the note there. Seven blocks become
+    # five: 36+8, 70+11, 86+3, 3001+16 and the orphan 3061. 86+3 stays short
+    # because nothing above 88 is polled here. Bench evidence is from an
+    # AC300, not this station.
+    max_poll_block = 16
+    max_poll_gap = 8
+
     def __init__(self):
         super().__init__(
             [
